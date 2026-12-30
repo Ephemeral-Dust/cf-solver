@@ -74,6 +74,16 @@ RUN if [ "$SKIP_BROWSER_DOWNLOAD" != "1" ]; then \
         echo "browser download skipped (pure-HTTP/PoW types only)"; \
     fi
 
+# ---------------------------------------------------------------------------
+# 4b. Node.js — Tencent TDC and other node-dependent flows shell out to 'node'
+#     (missing it = "[Errno 2] No such file or directory: 'node'" after all
+#     retries). Separate layer ON PURPOSE: installing it here keeps the heavy
+#    layers above (pip deps, ONNX models, browser download) cache-hits, so a
+#    change to this line does not trigger a full rebuild.
+# ---------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
 # drop privileges — never run the solver as root
 RUN useradd -m -u 10001 solver && chown -R solver:solver /app /opt/cloakbrowser 2>/dev/null || true
 USER solver
