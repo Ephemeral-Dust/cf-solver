@@ -1,0 +1,48 @@
+# cf-solver - self-hosted captcha sidecar (FastAPI on :8877).
+#
+# SECRETS: nothing sensitive lives in this file. CLOAKBROWSER_LICENSE_KEY,
+# SOLVER_TOKEN and any future API keys are read from a .env file on the
+# server, placed next to this compose file. The env file is OPTIONAL -
+# a missing .env does not break the deploy (required: false).
+#
+# MODELS: the bundled Dockerfile does NOT download the ONNX models
+# (~100 MB, needed for reCAPTCHA image challenges). Before building, either:
+#   a) run ./scripts/fetch_models.sh once in the repo clone, or
+#   b) add "RUN bash scripts/fetch_models.sh" after "COPY . ." in the Dockerfile.
+# .dockerignore keeps models/ in the build context, so they get baked in.
+
+services:
+  cf-solver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # Lean-image option (pure-HTTP/PoW types only; browser types fail fast):
+      # args:
+      #   SKIP_BROWSER_DOWNLOAD: "1"
+    image: cf-solver:local
+    container_name: cf-solver
+    restart: unless-stopped
+    init: true                 # reap Chromium zombie processes
+    shm_size: "1g"             # Chromium needs more than Docker's 64 MB default /dev/shm
+    ports:
+      - "8877:8877"
+    environment:
+      PORT: "8877"
+      # Headful Chromium on the Xvfb display (Dockerfile CMD uses xvfb-run).
+      # Matches run.sh / the README systemd unit - better fingerprints.
+      BROWSER_HEADLESS: "0"
+    env_file:
+      - path: .env
+        required: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8877/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+# Smoke test after deploy:
+#   curl -s -X POST http://localhost:8877/solve \
+#     -H 'Content-Type: application/json' \
+#     -d '{"type":"cloudflare","url":"https://nowsecure.nl/"}'
+#   -> {"type":"cloudflare","solved":true,"cf_clearance":{...},"user_agent":"..."}
