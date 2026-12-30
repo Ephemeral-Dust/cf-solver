@@ -17,10 +17,15 @@ bare domain was previously a silent miss → hang); urls with a path already wor
 **Token harvest is hardened against the api.js object-coercion quirk**: newer api.js
 flows resolve with an object (`{token, key}`) and write it into the response textarea
 via `dom.value = e`, which the DOM stringifies to the literal `[object Object]`. The
-harvest therefore prefers the token parsed from the widget's own `checkcaptcha` JSON
-reply (network capture, immune to DOM coercion), then the callback/textarea/getResponse
-reads — and rejects any value that isn't token-shaped instead of returning junk as
-"solved".
+harvest reads the token from three sources, newest-first — the widget's own
+`checkcaptcha` JSON reply (network capture, with a raw-text regex fallback for
+non-JSON bodies), the raw object recorded by an init script that wraps the
+`HTMLTextAreaElement.value` setter **before** coercion, and the JSON-parseable
+challenge→parent postMessages — and rejects any value that isn't token-shaped
+instead of returning junk as "solved". A failed solve returns its own diagnostics
+(clicked flag, challenge flag, every hcaptcha POST endpoint seen with body heads,
+raw writes, message samples) inside the error string, since the solve record in
+`/logs` is the only view into a remote browser session.
 
 **Image-grid challenges are solvable** — the canvas is sliced into 4×4 tiles, each
 classified by Mistral, matching tiles clicked via real mouse events. Multi-page

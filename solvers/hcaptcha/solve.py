@@ -15,8 +15,10 @@ Three modes:
      run post_fetch API calls from the same browser session.
 """
 import asyncio
+import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
@@ -120,42 +122,162 @@ def _token_from_json(obj) -> str:
     return best
 
 
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-\.\+/=]{40,}")
+
+
 def _attach_checkcaptcha_capture(page) -> dict:
     """Start capturing POST checkcaptcha responses into a shared holder.
 
     The checkcaptcha reply carries the token as plain JSON, immune to the
-    api.js textarea-coercion quirk. Returns a dict that fills in "token"
-    once the widget's own submit lands; empty dict means not captured yet.
+    api.js textarea-coercion quirk. Fills holder["token"] once the widget's
+    own submit lands; holder["diag"] collects what every hcaptcha POST reply
+    looked like (endpoint, status, body head), so a solve that yields no
+    token still says where it looked and what it found — the server's /logs
+    echoes the error string, and that is the only view into a remote solve.
     """
     holder: dict = {}
 
     async def _on_response(resp):
-        if "checkcaptcha" not in resp.url or holder.get("token"):
+        url = resp.url or ""
+        if holder.get("token") or "hcaptcha" not in url:
             return
+        is_check = "checkcaptcha" in url
+        if not is_check:
+            # Endpoint discovery for the failure diagnostics: the verify
+            # endpoint name has moved across api.js generations before, so
+            # sample the other hcaptcha POSTs too (capped, head only).
+            try:
+                method = resp.request.method
+            except Exception:
+                method = ""
+            if method not in ("POST", "PUT") or len(holder.get("diag", [])) >= 8:
+                return
         try:
-            tok = _token_from_json(await resp.json())
+            body = await resp.text()
+        except Exception as e:
+            if is_check:
+                holder.setdefault("diag", []).append(
+                    {"u": url[:110], "s": resp.status, "e": str(e)[:100]})
+            return
+        if not is_check:
+            holder.setdefault("diag", []).append(
+                {"u": url[:110], "s": resp.status, "h": body[:120]})
+            return
+        entry = {"u": url[:110], "s": resp.status}
+        holder.setdefault("diag", []).append(entry)
+        tok = ""
+        try:
+            tok = _token_from_json(json.loads(body))
+            if tok:
+                entry["got"] = "json"
         except Exception:
-            return  # encrypted body or already consumed — DOM fallback covers it
+            pass  # body is not plain JSON — fall through to the raw scan
+        if not tok:
+            cands = _TOKEN_RE.findall(body)
+            if cands:
+                cand = max(cands, key=len)
+                if _looks_like_token(cand):
+                    tok = cand
+                    entry["got"] = "regex"
         if tok:
             holder["token"] = tok
+        else:
+            entry["head"] = body[:140]
 
     page.on("response", _on_response)
     return holder
 
 
+# Runs in every frame before any page script. Hooks the DOM coercion point
+# itself: api.js writes its internal response with `$textArea1.dom.value = e`,
+# and newer flows hand it an object ({token, key}) — assigning an object to a
+# textarea value stringifies it to "[object Object]" through the prototype
+# setter. Wrapping that setter records the raw object BEFORE coercion, so the
+# harvest can read the token the DOM was about to destroy. The message
+# listener (challenge iframe -> parent) is endpoint-independent backup: only
+# JSON-parseable payloads are harvested from it, the rest serves diagnostics.
+_HARVEST_INIT_JS = """
+(() => {
+  const H = (window.__hcHarvest = window.__hcHarvest || {raw: [], msgs: [], err: ''});
+  try {
+    const d = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    if (d && d.set) {
+      Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
+        configurable: true,
+        get: d.get,
+        set(v) {
+          try {
+            if (v && typeof v === 'object' && H.raw.length < 20) H.raw.push(JSON.stringify(v));
+          } catch (e) { H.err = String(e).slice(0, 120); }
+          d.set.call(this, v);
+        },
+      });
+    }
+  } catch (e) { H.err = 'setter: ' + String(e).slice(0, 120); }
+  window.addEventListener('message', (ev) => {
+    try {
+      const x = ev.data;
+      if (x == null || H.msgs.length >= 60) return;
+      const s = typeof x === 'string' ? x : JSON.stringify(x);
+      if (s && s.length >= 20 && s.length <= 4000) H.msgs.push(s);
+    } catch (e) {}
+  }, true);
+})()
+"""
+
+
+async def _frame_harvest(page, name: str) -> list:
+    """Collect __hcHarvest.<name> entries recorded in every frame of the page."""
+    out: list = []
+    for fr in page.frames:
+        try:
+            vals = await fr.evaluate(
+                "() => (window.__hcHarvest && window.__hcHarvest.%s) || []" % name)
+        except Exception:
+            continue
+        if vals:
+            out.extend(vals)
+    return out
+
+
+def _token_from_recorded(records: list) -> str:
+    """Token from raw textarea writes / postMessages recorded pre-coercion.
+
+    Only values that JSON-parse are trusted: a raw substring scan over
+    arbitrary payloads could pick an encrypted blob that merely looks
+    token-shaped. Newest records first — the final write is the real one.
+    """
+    for s in reversed(records):
+        try:
+            obj = json.loads(s) if isinstance(s, str) else s
+        except Exception:
+            continue
+        tok = _token_from_json(obj)
+        if tok:
+            return tok
+    return ""
+
+
 async def _get_hcaptcha_token(page, max_attempts: int = 30,
                               captured: dict = None) -> str:
-    """Poll captured checkcaptcha reply + DOM textarea + getResponse().
+    """Poll captured checkcaptcha reply + raw pre-coercion writes + DOM reads.
 
     `captured` (from _attach_checkcaptcha_capture) is checked first each pass:
     it is the only source immune to api.js coercing an object response into
-    the textarea as "[object Object]". DOM reads are junk-guarded; a value
-    that fails _looks_like_token keeps the poll going rather than returning
-    garbage.
+    the textarea as "[object Object]". The raw-write records from the init
+    script hook the same moment from the DOM side, pre-coercion. DOM reads
+    are junk-guarded; a value that fails _looks_like_token keeps the poll
+    going rather than returning garbage.
     """
     for _ in range(max_attempts):
         if captured and captured.get("token"):
             return captured["token"]
+        # Raw textarea writes captured pre-coercion, newest first: this is
+        # the object api.js actually resolved with, read before the DOM
+        # stringified it into "[object Object]".
+        tok = _token_from_recorded(await _frame_harvest(page, "raw"))
+        if tok:
+            return tok
         # Check DOM textarea
         try:
             token = await page.evaluate(
@@ -259,10 +381,13 @@ async def solve_hcaptcha(sitekey: str, url: str, max_attempts: int = 3,
             page = await browser.new_page()
             try:
                 await page.route(route_glob(url), lambda r: r.fulfill(body=page_data, status=200))
+                await page.add_init_script(_HARVEST_INIT_JS)
                 captured = _attach_checkcaptcha_capture(page)
                 await page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 await asyncio.sleep(3)
 
+                clicked = False
+                had_challenge = False
                 for attempt in range(1, max_attempts + 1):
                     log.info("hCaptcha attempt %d/%d", attempt, max_attempts)
 
@@ -281,7 +406,8 @@ async def solve_hcaptcha(sitekey: str, url: str, max_attempts: int = 3,
                     log.info("hCaptcha checkbox clicked=%s", clicked)
                     await asyncio.sleep(3)
 
-                    if _has_challenge(page):
+                    had_challenge = _has_challenge(page)
+                    if had_challenge:
                         log.info("hCaptcha challenge detected — solving via vision")
                         solved = await _solve_challenge(page)
                         log.info("hCaptcha challenge solve=%s", solved)
@@ -297,7 +423,20 @@ async def solve_hcaptcha(sitekey: str, url: str, max_attempts: int = 3,
 
                     await asyncio.sleep(3 * attempt)  # backoff
 
-                return {"error": "No token obtained",
+                # The failure must be self-describing: on a remote instance
+                # the error string in the solve record is the only view into
+                # what the browser saw.
+                diag = {
+                    "clicked": clicked,
+                    "challenge": had_challenge,
+                    "check": captured.get("diag", [])[-6:],
+                    "raw": [str(v)[:160] for v in
+                            (await _frame_harvest(page, "raw"))[-6:]],
+                    "msgs": [str(v)[:160] for v in
+                             (await _frame_harvest(page, "msgs"))[-4:]],
+                }
+                return {"error": "No token obtained: "
+                                 + json.dumps(diag, default=str)[:700],
                         "elapsed": round(time.monotonic() - t0, 1)}
             finally:
                 await page.close()
@@ -320,12 +459,18 @@ async def solve_hcaptcha_invisible(sitekey: str, url: str, proxy: str = None) ->
             page = await browser.new_page()
             try:
                 await page.route(route_glob(url), lambda r: r.fulfill(body=body, status=200))
+                await page.add_init_script(_HARVEST_INIT_JS)
                 captured = _attach_checkcaptcha_capture(page)
                 await page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 for _ in range(25):
                     await asyncio.sleep(1)
                     if captured.get("token"):
                         return {"token": captured["token"],
+                                "elapsed": round(time.monotonic() - t0, 1),
+                                "method": "invisible"}
+                    token = _token_from_recorded(await _frame_harvest(page, "raw"))
+                    if token:
+                        return {"token": token,
                                 "elapsed": round(time.monotonic() - t0, 1),
                                 "method": "invisible"}
                     token = await page.evaluate("() => window.__token || ''")
@@ -337,7 +482,11 @@ async def solve_hcaptcha_invisible(sitekey: str, url: str, proxy: str = None) ->
                     if err:
                         return {"error": f"execute() failed: {err}",
                                 "elapsed": round(time.monotonic() - t0, 1)}
-                return {"error": "execute() timed out",
+                diag = {"check": captured.get("diag", [])[-4:],
+                        "raw": [str(v)[:160] for v in
+                                (await _frame_harvest(page, "raw"))[-4:]]}
+                return {"error": "execute() timed out: "
+                                 + json.dumps(diag, default=str)[:500],
                         "elapsed": round(time.monotonic() - t0, 1)}
             finally:
                 await page.close()
