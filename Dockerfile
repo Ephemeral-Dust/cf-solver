@@ -84,6 +84,16 @@ RUN if [ "$SKIP_BROWSER_DOWNLOAD" != "1" ]; then \
 RUN apt-get update && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
+# ---------------------------------------------------------------------------
+# 4c. Fonts — the #1 cause of blocks on aggressive sites (cloakbrowser docs):
+#    minimal Linux images lack these, so canvas/emoji hashes match no real
+#    browser. Tier 1 of the font setup; real Windows fonts are Tier 2.
+# ---------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        fonts-noto-color-emoji fonts-freefont-ttf fonts-unifont \
+        fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf \
+    && rm -rf /var/lib/apt/lists/*
+
 # drop privileges — never run the solver as root
 RUN useradd -m -u 10001 solver && chown -R solver:solver /app /opt/cloakbrowser 2>/dev/null || true
 USER solver
