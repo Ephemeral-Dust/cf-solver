@@ -14,6 +14,14 @@ Route-intercept matches the url via `route_glob` — a bare-domain url (`https:/
 is intercepted as `https://ex.com/**` so `goto`'s trailing-slash request is caught (a
 bare domain was previously a silent miss → hang); urls with a path already worked.
 
+**Token harvest is hardened against the api.js object-coercion quirk**: newer api.js
+flows resolve with an object (`{token, key}`) and write it into the response textarea
+via `dom.value = e`, which the DOM stringifies to the literal `[object Object]`. The
+harvest therefore prefers the token parsed from the widget's own `checkcaptcha` JSON
+reply (network capture, immune to DOM coercion), then the callback/textarea/getResponse
+reads — and rejects any value that isn't token-shaped instead of returning junk as
+"solved".
+
 **Image-grid challenges are solvable** — the canvas is sliced into 4×4 tiles, each
 classified by Mistral, matching tiles clicked via real mouse events. Multi-page
 challenges are handled (Next → Verify).

@@ -55,7 +55,13 @@ _INVISIBLE_PAGE = """<!DOCTYPE html><html><head>
       var wid = hcaptcha.render('hcaptcha-container', {
         sitekey: '__SITEKEY__',
         size: 'invisible',
-        callback: function(t) { window.__token = t; },
+        // Newer api.js flows hand the callback an object ({token, key})
+        // instead of the bare token string — normalize both shapes here so
+        // the harvest never stringifies an object to "[object Object]".
+        callback: function(t) {
+          window.__token = (t && typeof t === 'object')
+            ? String(t.token || t.response || '') : String(t || '');
+        },
         'error-callback': function(e) { window.__err = String(e); },
         'expired-callback': function() { window.__err = 'expired'; },
       });
@@ -73,24 +79,100 @@ def _browser_kwargs(proxy: str = None) -> dict:
 
 # ── Token harvest ─────────────────────────────────────────────────────
 
-async def _get_hcaptcha_token(page, max_attempts: int = 30) -> str:
-    """Poll [name=h-captcha-response] + hcaptcha.getResponse() for token."""
+def _looks_like_token(v) -> bool:
+    """True if v is plausibly a real hCaptcha token string.
+
+    api.js writes its internal response into the textarea with `dom.value = e`,
+    so when the internal flow resolves with an object (the newer async flow
+    resolves with {token, key}) the DOM coerces it to the literal string
+    "[object Object]" before we ever read it. Reject that and any other
+    non-token junk so the caller keeps polling instead of returning garbage
+    as a "solved" token.
+    """
+    return (isinstance(v, str) and len(v) >= 40 and " " not in v
+            and not v.startswith(("[object", "{")))
+
+
+def _token_from_json(obj) -> str:
+    """Pull the token string out of a checkcaptcha JSON response.
+
+    Prefers the documented field names; falls back to the longest string
+    value anywhere in the payload (tokens are ~100+ chars, everything else
+    the API returns is shorter or structured).
+    """
+    best = ""
+    if isinstance(obj, dict):
+        for name in ("token", "response", "pass_token", "captcha_token"):
+            v = obj.get(name)
+            if _looks_like_token(v):
+                return v
+        for v in obj.values():
+            t = _token_from_json(v)
+            if len(t) > len(best):
+                best = t
+    elif isinstance(obj, list):
+        for v in obj:
+            t = _token_from_json(v)
+            if len(t) > len(best):
+                best = t
+    elif _looks_like_token(obj):
+        best = obj
+    return best
+
+
+def _attach_checkcaptcha_capture(page) -> dict:
+    """Start capturing POST checkcaptcha responses into a shared holder.
+
+    The checkcaptcha reply carries the token as plain JSON, immune to the
+    api.js textarea-coercion quirk. Returns a dict that fills in "token"
+    once the widget's own submit lands; empty dict means not captured yet.
+    """
+    holder: dict = {}
+
+    async def _on_response(resp):
+        if "checkcaptcha" not in resp.url or holder.get("token"):
+            return
+        try:
+            tok = _token_from_json(await resp.json())
+        except Exception:
+            return  # encrypted body or already consumed — DOM fallback covers it
+        if tok:
+            holder["token"] = tok
+
+    page.on("response", _on_response)
+    return holder
+
+
+async def _get_hcaptcha_token(page, max_attempts: int = 30,
+                              captured: dict = None) -> str:
+    """Poll captured checkcaptcha reply + DOM textarea + getResponse().
+
+    `captured` (from _attach_checkcaptcha_capture) is checked first each pass:
+    it is the only source immune to api.js coercing an object response into
+    the textarea as "[object Object]". DOM reads are junk-guarded; a value
+    that fails _looks_like_token keeps the poll going rather than returning
+    garbage.
+    """
     for _ in range(max_attempts):
-        # Check DOM first
+        if captured and captured.get("token"):
+            return captured["token"]
+        # Check DOM textarea
         try:
             token = await page.evaluate(
                 "() => (document.querySelector('[name=h-captcha-response]') || {}).value || ''"
             )
-            if token:
+            if _looks_like_token(token):
                 return token
         except Exception:
             pass
-        # Check via hcaptcha.getResponse()
+        # Check via hcaptcha.getResponse() (may hand back an object on new api.js)
         try:
             token = await page.evaluate(
                 "() => { try { return hcaptcha.getResponse() || ''; } catch(e) { return ''; } }"
             )
-            if token:
+            if isinstance(token, dict):
+                token = token.get("token") or token.get("response") or ""
+            if _looks_like_token(token):
                 return token
         except Exception:
             pass
@@ -177,6 +259,7 @@ async def solve_hcaptcha(sitekey: str, url: str, max_attempts: int = 3,
             page = await browser.new_page()
             try:
                 await page.route(route_glob(url), lambda r: r.fulfill(body=page_data, status=200))
+                captured = _attach_checkcaptcha_capture(page)
                 await page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 await asyncio.sleep(3)
 
@@ -184,7 +267,8 @@ async def solve_hcaptcha(sitekey: str, url: str, max_attempts: int = 3,
                     log.info("hCaptcha attempt %d/%d", attempt, max_attempts)
 
                     # Try auto-populate (passive/no-challenge config)
-                    token = await _get_hcaptcha_token(page, max_attempts=5)
+                    token = await _get_hcaptcha_token(page, max_attempts=5,
+                                                      captured=captured)
                     if token:
                         return {"token": token, "expires_in": 120,
                                 "elapsed": round(time.monotonic() - t0, 1),
@@ -204,7 +288,8 @@ async def solve_hcaptcha(sitekey: str, url: str, max_attempts: int = 3,
                         if not solved:
                             await _close_challenge(page)
 
-                    token = await _get_hcaptcha_token(page, max_attempts=15)
+                    token = await _get_hcaptcha_token(page, max_attempts=15,
+                                                      captured=captured)
                     if token:
                         return {"token": token, "expires_in": 120,
                                 "elapsed": round(time.monotonic() - t0, 1),
@@ -235,11 +320,16 @@ async def solve_hcaptcha_invisible(sitekey: str, url: str, proxy: str = None) ->
             page = await browser.new_page()
             try:
                 await page.route(route_glob(url), lambda r: r.fulfill(body=body, status=200))
+                captured = _attach_checkcaptcha_capture(page)
                 await page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 for _ in range(25):
                     await asyncio.sleep(1)
+                    if captured.get("token"):
+                        return {"token": captured["token"],
+                                "elapsed": round(time.monotonic() - t0, 1),
+                                "method": "invisible"}
                     token = await page.evaluate("() => window.__token || ''")
-                    if token:
+                    if _looks_like_token(token):
                         return {"token": token,
                                 "elapsed": round(time.monotonic() - t0, 1),
                                 "method": "invisible"}
