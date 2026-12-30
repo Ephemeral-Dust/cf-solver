@@ -20,8 +20,6 @@
 #    made every browser-based solve return 500.
 #  * Added scripts/fetch_models.sh so the ~100 MB ONNX models are baked in;
 #    without them reCAPTCHA image challenges degrade to the vision fallback.
-#  * Added nodejs — Tencent TDC (and other node-dependent flows) shell out to
-#    'node'; without it they fail with Errno 2 after all retries.
 
 FROM python:3.11-slim-bookworm
 
@@ -40,7 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl xvfb xauth \
         fonts-liberation fonts-dejavu-core \
         libasound2 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 \
-        libatomic1 nodejs \
+        libatomic1 \
         libcairo2 libcups2 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0 \
         libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 \
         libxdamage1 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrandr2 \
@@ -67,8 +65,11 @@ RUN bash scripts/fetch_models.sh || echo "WARNING: fetch_models.sh failed — im
 #    SKIP_BROWSER_DOWNLOAD=1 to omit it (pure-HTTP/PoW types still work).
 # ---------------------------------------------------------------------------
 ARG SKIP_BROWSER_DOWNLOAD=0
+# Fault-tolerant: a crash here (e.g. exit 139 SIGSEGV on some hosts) must not
+# block the build — cloakbrowser self-heals by downloading at first solve
+# (checksum-verified), it just makes that first solve slower.
 RUN if [ "$SKIP_BROWSER_DOWNLOAD" != "1" ]; then \
-        python -m cloakbrowser install; \
+        python -m cloakbrowser install || echo "WARNING: cloakbrowser install failed — browser will download at first /solve"; \
     else \
         echo "browser download skipped (pure-HTTP/PoW types only)"; \
     fi
