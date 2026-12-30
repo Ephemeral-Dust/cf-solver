@@ -52,6 +52,15 @@ RUN pip install --no-cache-dir -r requirements-docker.txt
 COPY . .
 
 # ---------------------------------------------------------------------------
+# 3b. ONNX models (~100 MB) - NOT carried in the git clone. fetch_models.sh
+#     downloads them from Hugging Face (curl-only, idempotent, public repo).
+#     Without them, image-based challenges (reCAPTCHA tiles, rotate, etc.)
+#     degrade to vision-API fallbacks. Runs as root; the chown below fixes
+#     ownership for the solver user.
+# ---------------------------------------------------------------------------
+RUN bash scripts/fetch_models.sh
+
+# ---------------------------------------------------------------------------
 # 4. Browser binary — baked in so the first /solve is fast.
 #    SKIP_BROWSER_DOWNLOAD=1 to omit it (pure-HTTP/PoW types still work).
 # ---------------------------------------------------------------------------
