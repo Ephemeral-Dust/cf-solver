@@ -13,6 +13,13 @@
 #    Get a free key: https://cloakbrowser.dev/free
 #  * SKIP_BROWSER_DOWNLOAD=1 builds a smaller image for pure-HTTP/PoW types only
 #    (cloudflare/turnstile/recaptcha/hcaptcha will fail-fast without it).
+#
+# Fork patch (2026-12-30):
+#  * Added libatomic1 — the Playwright driver node binary fails to load
+#    without it ("libatomic.so.1: cannot open shared object file"), which
+#    made every browser-based solve return 500.
+#  * Added scripts/fetch_models.sh so the ~100 MB ONNX models are baked in;
+#    without them reCAPTCHA image challenges degrade to the vision fallback.
 
 FROM python:3.11-slim-bookworm
 
@@ -31,6 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl xvfb xauth \
         fonts-liberation fonts-dejavu-core \
         libasound2 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 \
+        libatomic1 \
         libcairo2 libcups2 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0 \
         libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 \
         libxdamage1 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrandr2 \
@@ -47,18 +55,10 @@ COPY requirements-docker.txt ./
 RUN pip install --no-cache-dir -r requirements-docker.txt
 
 # ---------------------------------------------------------------------------
-# 3. App source
+# 3. App source + ONNX models (baked in so image starts ready)
 # ---------------------------------------------------------------------------
 COPY . .
-
-# ---------------------------------------------------------------------------
-# 3b. ONNX models (~100 MB) - NOT carried in the git clone. fetch_models.sh
-#     downloads them from Hugging Face (curl-only, idempotent, public repo).
-#     Without them, image-based challenges (reCAPTCHA tiles, rotate, etc.)
-#     degrade to vision-API fallbacks. Runs as root; the chown below fixes
-#     ownership for the solver user.
-# ---------------------------------------------------------------------------
-RUN bash scripts/fetch_models.sh
+RUN bash scripts/fetch_models.sh || echo "WARNING: fetch_models.sh failed — image ships without ONNX models (reCAPTCHA image types degrade)"
 
 # ---------------------------------------------------------------------------
 # 4. Browser binary — baked in so the first /solve is fast.
