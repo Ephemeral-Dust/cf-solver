@@ -20,6 +20,8 @@
 #    made every browser-based solve return 500.
 #  * Added scripts/fetch_models.sh so the ~100 MB ONNX models are baked in;
 #    without them reCAPTCHA image challenges degrade to the vision fallback.
+#  * Added nodejs — Tencent TDC (and other node-dependent flows) shell out to
+#    'node'; without it they fail with Errno 2 after all retries.
 
 FROM python:3.11-slim-bookworm
 
@@ -38,7 +40,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl xvfb xauth \
         fonts-liberation fonts-dejavu-core \
         libasound2 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 \
-        libatomic1 \
+        libatomic1 nodejs \
         libcairo2 libcups2 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0 \
         libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 \
         libxdamage1 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrandr2 \
