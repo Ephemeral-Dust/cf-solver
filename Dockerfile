@@ -94,6 +94,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf \
     && rm -rf /var/lib/apt/lists/*
 
+# ---------------------------------------------------------------------------
+# 4d. Real Windows fonts (Tier 2) — complete the Windows persona. The 8 font
+#     families cloakbrowser checks for (Segoe UI, Segoe UI Light, Calibri,
+#     Marlett, MS UI Gothic, Franklin Gothic, Consolas, Courier New) plus
+#     bold/italic variants, copied from a real Windows machine. Without them,
+#     font enumeration (FingerprintJS/CreepJS) mismatches the Windows claim —
+#     a bot tell that can keep managed challenges looping. Once all 8 tells
+#     are present the "Incomplete Windows font set" warning stops firing.
+# ---------------------------------------------------------------------------
+COPY windows-fonts/ /usr/local/share/fonts/windows/
+RUN apt-get update && apt-get install -y --no-install-recommends fontconfig \
+    && fc-cache -f && rm -rf /var/lib/apt/lists/*
+
 # drop privileges — never run the solver as root
 RUN useradd -m -u 10001 solver && chown -R solver:solver /app /opt/cloakbrowser 2>/dev/null || true
 USER solver
