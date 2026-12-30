@@ -20,6 +20,32 @@ from pydantic import BaseModel, Field, model_validator
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("captcha-solver")
 
+
+def _load_dotenv() -> None:
+    """KEY=VALUE lines from a `.env` beside this file fill the environment
+    before any solver reads it; real environment variables always win. The
+    file is gitignored (secrets never land in the repo). Deliberately
+    dependency-free — this stays ten lines instead of pulling python-dotenv.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(path):
+        return
+    loaded = 0
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            if key and key not in os.environ:
+                os.environ[key] = value.strip().strip('"').strip("'")
+                loaded += 1
+    log.info("loaded %d var(s) from %s", loaded, path)
+
+
+_load_dotenv()
+
 _DESCRIPTION = """
 Local captcha-solving HTTP sidecar built on **CloakBrowser** (self-hosted anti-detect
 Chromium). Solves challenges by driving them in a real browser engine.

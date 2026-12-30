@@ -1,17 +1,37 @@
-"""Mistral vision key pool — round-robin + auto-failover over many API keys.
+"""Vision API key pool — round-robin + auto-failover over many API keys.
 
 Shared by the reCAPTCHA and hCaptcha image solvers. Exposes `classify` (yes/no),
 `classify_custom`, and `ask` (free-form, e.g. numbered-grid cell picks).
 
-`apikey.txt` holds thousands of keys; the pool starts at a caller-chosen offset,
-rotates round-robin, and on a per-key failure (401/403/429) parks the key for a
-wall-clock cooldown and retries the SAME request on the next key.
+Works against any OpenAI-compatible chat-completions gateway (Mistral pixtral
+by default; e.g. Xiaomi MiMo, OpenRouter, a self-hosted vLLM — anything that
+takes `messages` with a base64 `image_url` part and answers under
+`choices[0].message.content`). Nothing about the gateway is hardcoded:
+
+    VLM_BASE_URL    gateway root, e.g. https://api.mistral.ai/v1 or
+                    https://token-plan-sgp.xiaomimimo.com/v1 — /chat/completions
+                    is appended unless the URL already names it. Default Mistral.
+    VLM_API_KEY     single key from env; VLM_API_KEYS may hold several, comma-
+                    or whitespace-separated. When set they override apikey.txt.
+    VLM_MODEL       model for every vision call, overriding the per-solver
+                    default (e.g. mimo-v2.6-flash).
+
+`apikey.txt` (fallback when no env keys) holds thousands of keys; the pool
+starts at a caller-chosen offset, rotates round-robin, and on a per-key failure
+(401/403/429) parks the key for a wall-clock cooldown and retries the SAME
+request on the next key.
+
+Gateways differ in two OpenAI-compat details and the pool adapts to each after
+the first call, remembering the shape it learned: strict field sets that reject
+`max_tokens` (they want `max_completion_tokens`), and reasoning-first models
+that leave `content` empty unless thinking is explicitly disabled.
 
 Sync + stdlib only (urllib) — call from async via asyncio.to_thread.
 """
 import itertools
 import json
 import logging
+import os
 import threading
 import time
 import urllib.error
@@ -20,27 +40,56 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-_ENDPOINT = "https://api.mistral.ai/v1/chat/completions"
-# pixtral-12b-2409 is the vision model that actually works on this gateway.
+# Vision gateway root; the endpoint is derived from it per call (see _endpoint)
+# so a .env loaded after this import still takes effect.
+_DEFAULT_BASE = "https://api.mistral.ai/v1"
+# pixtral-12b-2409 is the vision model that works on the default Mistral gateway.
 # mistral-medium-latest returns 429 (rate-limited) for every key in the pool.
+# VLM_MODEL (env) overrides this for every pool, whatever a caller passed.
 _DEFAULT_MODEL = "pixtral-12b-2409"
 # Per-key failures worth rotating past; 5xx is transient (retry same key once).
 _ROTATE_STATUS = {401, 403, 429}
 _COOLDOWN_S = 60  # wall-clock park duration for a failed key
 
 
+def _endpoint() -> str:
+    """Chat-completions endpoint of the configured vision gateway.
+
+    `VLM_BASE_URL` names the gateway root; a URL that already ends in
+    `/chat/completions` is used verbatim. Read per call so the env (or a .env
+    loaded later) always wins over anything captured at import time.
+    """
+    base = os.environ.get("VLM_BASE_URL", _DEFAULT_BASE).rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    return base + "/chat/completions"
+
+
+def _env_keys() -> list:
+    """Keys from VLM_API_KEYS (comma/whitespace separated) or VLM_API_KEY."""
+    raw = os.environ.get("VLM_API_KEYS") or os.environ.get("VLM_API_KEY") or ""
+    parts = raw.replace(",", "\n").split()
+    return [k for k in parts if k and not k.startswith("#")]
+
+
 class KeyPool:
     def __init__(self, keyfile: str, model: str = _DEFAULT_MODEL,
                  start_index: int = 0):
-        p = Path(keyfile)
-        raw = p.read_text().splitlines() if p.exists() else []
-        keys = [k.strip() for k in raw if k.strip() and not k.strip().startswith("#")]
+        # env keys override the keypool file; the file stays the fallback
+        env = _env_keys()
+        if env:
+            keys = env
+        else:
+            p = Path(keyfile)
+            raw = p.read_text().splitlines() if p.exists() else []
+            keys = [k.strip() for k in raw if k.strip() and not k.strip().startswith("#")]
         # dedupe, preserve order
         seen = set()
         self.keys = [k for k in keys if not (k in seen or seen.add(k))]
         # Empty pool allowed at construct time (ONNX-only recaptcha path).
         # classify/ask still raise if no keys when vision is actually needed.
-        self.model = model
+        # VLM_MODEL wins over whatever model the caller passed in.
+        self.model = os.environ.get("VLM_MODEL") or model
         self._lock = threading.Lock()
         # round-robin cursor, started at a caller-chosen offset to spread load
         if self.keys:
@@ -50,12 +99,16 @@ class KeyPool:
         else:
             self._cursor = itertools.cycle([""])  # dummy; _next_live_key will raise
         self._dead: dict[str, float] = {}   # key -> monotonic time it's live again
+        # learned body shape: 0 = stock OpenAI (max_tokens), 1 = gateway that
+        # wants max_completion_tokens and thinking explicitly off (see _body)
+        self._shape = 0
 
     def _next_live_key(self) -> str:
         with self._lock:
             if not self.keys:
                 raise RuntimeError(
-                    "no Mistral keys in common/apikey.txt — image challenges need keys "
+                    "no vision API keys — set VLM_API_KEY/VLM_API_KEYS or fill "
+                    "common/apikey.txt — image challenges need keys "
                     "or classifier=yolo with ONNX model")
             now = time.monotonic()
             for _ in range(len(self.keys)):
@@ -70,27 +123,43 @@ class KeyPool:
         with self._lock:
             self._dead[key] = time.monotonic() + cooldown
 
+    def _body(self, image_b64: str, prompt: str, max_tokens: int) -> bytes:
+        """Request body in the shape this gateway has accepted before.
+
+        Shape 0 is stock OpenAI. Shape 1 swaps the token cap field to
+        `max_completion_tokens` (strict gateways 400 on `max_tokens`) and
+        disables thinking (reasoning-first models spend the whole cap on
+        chain-of-thought and leave `content` empty).
+        """
+        cap = "max_completion_tokens" if self._shape else "max_tokens"
+        body = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url",
+                 "image_url": {"url": f"data:image/png;base64,{image_b64}"}}]}],
+            cap: max_tokens, "temperature": 0,
+        }
+        if self._shape:
+            body["thinking"] = {"type": "disabled"}
+        return json.dumps(body).encode()
+
     def _call(self, image_b64: str, prompt: str,
               max_keys: int, timeout: int, max_tokens: int) -> str:
-        """Call Mistral vision, return raw response string (lowercased, stripped).
+        """Call the vision gateway, return raw response string (lowercased, stripped).
 
         Rotates keys on 401/403/429 (parks dead) and 5xx (transient).
-        Returns '' on total failure.
+        Adapts the request body shape once per pool when the gateway rejects
+        `max_tokens` (400) or answers with empty content — those retries do
+        not burn key-rotation budget. Returns '' on total failure.
         """
-        body = json.dumps({
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url",
-                         "image_url": {"url": f"data:image/png;base64,{image_b64}"}}]}],
-                    "max_tokens": max_tokens, "temperature": 0,
-                }).encode()
-
         last_err = None
-        for _ in range(min(max_keys, len(self.keys))):
+        tried = 0
+        budget = min(max_keys, len(self.keys)) if self.keys else 1
+        while tried < budget:
             key = self._next_live_key()
             req = urllib.request.Request(
-                _ENDPOINT, data=body,
+                _endpoint(), data=self._body(image_b64, prompt, max_tokens),
                 headers={"Content-Type": "application/json",
                          "Authorization": "Bearer " + key})
             try:
@@ -99,17 +168,35 @@ class KeyPool:
                 txt = data["choices"][0]["message"]["content"]
                 if isinstance(txt, list):
                     txt = ' '.join(p.get('text', '') for p in txt if isinstance(p, dict))
-                return txt.strip().lower()
+                txt = txt.strip().lower()
+                if not txt and self._shape == 0:
+                    # answered but left content empty — reasoning-first gateway
+                    # thinking by default; retry with thinking explicitly off
+                    log.info("vision gateway returned empty content; retrying with "
+                             "thinking disabled (shape 1)")
+                    self._shape = 1
+                    continue
+                return txt
             except urllib.error.HTTPError as e:
                 last_err = f"HTTP {e.code}"
+                if e.code == 400 and self._shape == 0:
+                    # strict gateway rejects max_tokens — adapt to
+                    # max_completion_tokens + disabled thinking and retry
+                    log.info("vision gateway rejected stock OpenAI body (HTTP 400); "
+                             "adapting to max_completion_tokens shape")
+                    self._shape = 1
+                    continue
                 if e.code in _ROTATE_STATUS:
                     self._park(key)
+                    tried += 1
                     continue
                 if 500 <= e.code < 600:
+                    tried += 1
                     continue  # transient, try next key
                 break  # 4xx we don't understand — stop
             except Exception as e:  # timeout, JSON, network
                 last_err = str(e).splitlines()[0]
+                tried += 1
                 continue
         log.warning("_call failed for %r after key rotation: %s", prompt[:60], last_err)
         return ''

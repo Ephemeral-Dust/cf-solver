@@ -206,6 +206,11 @@ Full OpenAPI at `/docs` — every field typed.
 | `SOLVER_POOL_FILE` | `proxies.txt` | proxy pool persistence file |
 | `SOLVER_POOL_CHECK_INTERVAL` | `300` | background health sweep (seconds, `0` = off) |
 | `TURNSTILE_GEOIP` | unset | `1` = align tz/locale to proxy exit IP |
+| `VLM_BASE_URL` | `https://api.mistral.ai/v1` | vision gateway root for image challenges — any OpenAI-compatible chat API (`/chat/completions` appended unless the URL already names it) |
+| `VLM_API_KEY` / `VLM_API_KEYS` | unset | vision key(s) from env (comma- or whitespace-separated); when set they override `solvers/common/apikey.txt` |
+| `VLM_MODEL` | per-solver default (`pixtral-12b-2409`) | model for every vision call, e.g. `mimo-v2.6-flash`; overrides the per-solver `*_MISTRAL_MODEL` envs |
+
+A `.env` file beside `server.py` (gitignored) is auto-loaded at startup; real environment variables always win over it. The vision client adapts the request body to the configured gateway after the first call (gateways that reject `max_tokens`, models that think by default), so no per-gateway code edits are needed.
 
 Proxy per-request only: `"proxy": "http://user:pass@host:port"` (or `"pool"` — below).
 `cf_clearance` replays require the same IP + UA + TLS fingerprint (curl_cffi).
