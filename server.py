@@ -14,7 +14,8 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from contextlib import asynccontextmanager
-from fastapi import Body, Depends, FastAPI, FileResponse, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, Field, model_validator
 

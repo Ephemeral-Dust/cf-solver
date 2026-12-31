@@ -17,6 +17,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import time
 from pathlib import Path
@@ -334,20 +335,25 @@ async def _classify_tiles(fr, keypool, target: str) -> list[int]:
 
 async def _click_tiles(page, indices: list[int], geom: dict,
                        cbox: dict, canvas_w: int, canvas_h: int) -> None:
-    """Click cell centers on the canvas via page.mouse, using detected geometry.
+    """Click matching cells on the canvas via page.mouse, using detected geometry.
 
     page.mouse.click dispatches real OS-level events that hCaptcha respects.
     Canvas pixels scale to the on-screen box by bounding-box/canvas-attribute
-    ratio (devicePixelRatio differs between them); cell centers come from the
-    same boundaries the overlay drew, so clicks land where the label sits.
+    ratio (devicePixelRatio differs between them); cell areas come from the
+    same boundaries the overlay drew, so clicks land on the right tiles.
+    Each click picks a random point in the cell's middle band rather than
+    the exact center — dead-center clicks on every tile are a robot tell
+    in mouse-coordinate scoring (pattern borrowed from captain's humanize).
     """
     n = geom["n"]
     sx = cbox["width"] / canvas_w if canvas_w else 1.0
     sy = cbox["height"] / canvas_h if canvas_h else 1.0
     for idx in indices:
         col, row = idx % n, idx // n
-        px = (geom["xb"][col] + geom["xb"][col + 1]) / 2
-        py = (geom["yb"][row] + geom["yb"][row + 1]) / 2
+        x0, x1 = geom["xb"][col], geom["xb"][col + 1]
+        y0, y1 = geom["yb"][row], geom["yb"][row + 1]
+        px = x0 + (x1 - x0) * random.uniform(0.32, 0.68)
+        py = y0 + (y1 - y0) * random.uniform(0.32, 0.68)
         x, y = cbox["x"] + px * sx, cbox["y"] + py * sy
         try:
             await page.mouse.click(x, y)
@@ -358,7 +364,10 @@ async def _click_tiles(page, indices: list[int], geom: dict,
 
 def _cell_click_xy(geom: dict, idx: int, cbox: dict,
                    canvas_w: int, canvas_h: int) -> tuple[float, float]:
-    """On-screen (x, y) center of cell `idx` — same mapping _click_tiles uses."""
+    """On-screen (x, y) center of cell `idx` — same coordinate mapping as
+    _click_tiles, but deliberately without jitter: drag drops need the exact
+    center so the block lands squarely on the target cell.
+    """
     n = geom["n"]
     sx = cbox["width"] / canvas_w if canvas_w else 1.0
     sy = cbox["height"] / canvas_h if canvas_h else 1.0
