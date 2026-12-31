@@ -768,8 +768,8 @@ async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
     system = (
         "You are a drag planner. You receive an image with a red 10x10 "
         "percentage ruler (labels 0,10,...,90 along the top and left edges) "
-        "and a task. Reply with at most one short reasoning line, then a "
-        f"final line formatted exactly `Answer: {ex_single}` — grab the "
+        "and a task. Reply with exactly one line and nothing else, "
+        f"formatted exactly `Answer: {ex_single}` — grab the "
         "point x1,y1, an arrow, then the drop point x2,y2; each value "
         "0..100 = percent of image width/height, x first. Several drags: "
         f"separate the operations with semicolons, e.g. `Answer: {ex_multi}`. "
@@ -816,7 +816,8 @@ async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
     if problems:
         fix = ("; ".join(problems).capitalize()
                + ". Re-answer with the correct number of operations, "
-                 "semicolon-separated, reading real positions off the ruler.")
+                 "semicolon-separated, reading real positions off the ruler, "
+                 "as the only line of your reply.")
         text = await asyncio.to_thread(keypool.ask, marked, prompt + "\n" + fix,
                                        8, 180, 1600, system)
         log.info("_solve_drag reask -> %s", text[:200])

@@ -106,13 +106,18 @@ class KeyPool:
         else:
             self._cursor = itertools.cycle([""])  # dummy; _next_live_key will raise
         self._dead: dict[str, float] = {}   # key -> monotonic time it's live again
-        # learned body shape: 0 = stock OpenAI (max_tokens), 1 = gateway that
-        # wants max_completion_tokens and thinking explicitly off (see _body)
-        self._shape = 0
+        # learned body shape: 1 (default) = max_completion_tokens + thinking
+        # explicitly off; 0 = stock OpenAI fallback for gateways that reject
+        # that body (see _body). Runs 7/8: thinking-first gateways burn the
+        # whole completion cap on chain-of-thought and never reach the
+        # Answer: line, so thinking-off is the starting shape, not a retry.
+        self._shape = 1
+        self._adapts = 0  # shape-flip guard so 400/empty loops can't oscillate
         # one line at construction so a misconfigured or stale gateway config
         # is visible in the container logs without pasting the env file
-        log.info("KeyPool: base=%s model=%s keys=%d anon=%s",
-                 base or _DEFAULT_BASE, self.model, len(self.keys), self.anon)
+        log.info("KeyPool: base=%s model=%s keys=%d anon=%s shape=%d",
+                 base or _DEFAULT_BASE, self.model, len(self.keys), self.anon,
+                 self._shape)
 
     def _next_live_key(self) -> str:
         with self._lock:
@@ -139,12 +144,18 @@ class KeyPool:
 
     def _body(self, image_b64: str, prompt: str, max_tokens: int,
               system: str = "") -> bytes:
-        """Request body in the shape this gateway has accepted before.
+        """Request body in the shape this gateway accepts.
 
-        Shape 0 is stock OpenAI. Shape 1 swaps the token cap field to
-        `max_completion_tokens` (strict gateways 400 on `max_tokens`) and
-        disables thinking (reasoning-first models spend the whole cap on
-        chain-of-thought and leave `content` empty).
+        Shape 1 (the default) sends `max_completion_tokens` and turns
+        thinking off: every vision task in this solver is a
+        format-following job, and thinking-first gateways spend the whole
+        completion cap on chain-of-thought and never reach the Answer:
+        line. Shape 0 is the stock OpenAI fallback for gateways that 400
+        on the shape-1 body. For model names containing "mimo", shape 1
+        also carries MiMo's second disable spelling (reasoning_effort
+        none, live-verified against api.xiaomimimo.com), because some
+        proxies flatten reasoning into content and ignore the thinking
+        field entirely.
 
         `system` (optional) prepends a system message: small models follow an
         output-format contract stated as a system rule far more reliably than
@@ -165,6 +176,8 @@ class KeyPool:
         }
         if self._shape:
             body["thinking"] = {"type": "disabled"}
+            if "mimo" in (self.model or "").lower():
+                body["reasoning_effort"] = "none"
         return json.dumps(body).encode()
 
     def _call(self, image_b64: str, prompt: str,
@@ -173,9 +186,10 @@ class KeyPool:
         """Call the vision gateway, return raw response string (lowercased, stripped).
 
         Rotates keys on 401/403/429 (parks dead) and 5xx (transient).
-        Adapts the request body shape once per pool when the gateway rejects
-        `max_tokens` (400) or answers with empty content — those retries do
-        not burn key-rotation budget. Returns '' on total failure.
+        Adapts the request body shape (at most twice per pool, so the
+        ladder can't oscillate) when the gateway rejects the current body
+        (400) or answers with empty content — those retries do not burn
+        key-rotation budget. Returns '' on total failure.
         """
         last_err = None
         tried = 0
@@ -203,10 +217,10 @@ class KeyPool:
                 if isinstance(reason, list):
                     reason = ' '.join(p.get('text', '') for p in reason if isinstance(p, dict))
                 if not txt.strip():
-                    if self._shape == 0:
-                        # thinking left content empty — retry with thinking
-                        # explicitly off (the gateway honors it; the caller's
-                        # own client config proves it — same body shape)
+                    if self._shape == 0 and self._adapts < 2:
+                        # stock body hit a thinking gateway that left content
+                        # empty — retry with thinking explicitly off
+                        self._adapts += 1
                         log.info("vision gateway returned empty content "
                                  "(reasoning %d chars); retrying with thinking "
                                  "disabled (shape 1)", len(reason))
@@ -221,12 +235,14 @@ class KeyPool:
                 return txt
             except urllib.error.HTTPError as e:
                 last_err = f"HTTP {e.code}"
-                if e.code == 400 and self._shape == 0:
-                    # strict gateway rejects max_tokens — adapt to
-                    # max_completion_tokens + disabled thinking and retry
-                    log.info("vision gateway rejected stock OpenAI body (HTTP 400); "
-                             "adapting to max_completion_tokens shape")
-                    self._shape = 1
+                if e.code == 400 and self._adapts < 2:
+                    # gateway rejects the current body — walk the shape
+                    # ladder the other way: thinking-off shape <-> stock
+                    self._adapts += 1
+                    log.info("vision gateway rejected shape %d body (HTTP 400); "
+                             "adapting to shape %d", self._shape,
+                             0 if self._shape else 1)
+                    self._shape = 0 if self._shape else 1
                     continue
                 if e.code in _ROTATE_STATUS:
                     self._park(key)
