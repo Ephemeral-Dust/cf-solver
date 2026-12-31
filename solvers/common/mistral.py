@@ -13,8 +13,11 @@ takes `messages` with a base64 `image_url` part and answers under
                     is appended unless the URL already names it. Default Mistral.
     VLM_API_KEY     single key from env; VLM_API_KEYS may hold several, comma-
                     or whitespace-separated. When set they override apikey.txt.
+                    No keys anywhere + a custom VLM_BASE_URL = a keyless local
+                    gateway (llama.cpp/Ollama/vLLM): calls go unauthenticated.
     VLM_MODEL       model for every vision call, overriding the per-solver
-                    default (e.g. mimo-v2.6-flash).
+                    default (e.g. mimo-v2.6-flash, or a local quantization tag
+                    like LFM2.5-VL-3B-...-GGUF:Q4_K_S as llama.cpp names it).
 
 `apikey.txt` (fallback when no env keys) holds thousands of keys; the pool
 starts at a caller-chosen offset, rotates round-robin, and on a per-key failure
@@ -87,9 +90,13 @@ class KeyPool:
         seen = set()
         self.keys = [k for k in keys if not (k in seen or seen.add(k))]
         # Empty pool allowed at construct time (ONNX-only recaptcha path).
-        # classify/ask still raise if no keys when vision is actually needed.
+        # classify/ask raise if no keys exist on the default gateway when
+        # vision is actually needed; on a custom base URL an empty pool means
+        # a keyless local gateway and calls run unauthenticated (self.anon).
         # VLM_MODEL wins over whatever model the caller passed in.
         self.model = os.environ.get("VLM_MODEL") or model
+        base = os.environ.get("VLM_BASE_URL", "").rstrip("/")
+        self.anon = bool(base) and base != _DEFAULT_BASE and not self.keys
         self._lock = threading.Lock()
         # round-robin cursor, started at a caller-chosen offset to spread load
         if self.keys:
@@ -106,9 +113,12 @@ class KeyPool:
     def _next_live_key(self) -> str:
         with self._lock:
             if not self.keys:
+                if self.anon:
+                    return ""  # keyless local gateway: no credential to rotate
                 raise RuntimeError(
                     "no vision API keys — set VLM_API_KEY/VLM_API_KEYS or fill "
-                    "common/apikey.txt — image challenges need keys "
+                    "common/apikey.txt (or point VLM_BASE_URL at a keyless "
+                    "local gateway) — image challenges need keys "
                     "or classifier=yolo with ONNX model")
             now = time.monotonic()
             for _ in range(len(self.keys)):
@@ -168,24 +178,42 @@ class KeyPool:
         budget = min(max_keys, len(self.keys)) if self.keys else 1
         while tried < budget:
             key = self._next_live_key()
+            headers = {"Content-Type": "application/json"}
+            if key:  # keyless local gateway sends no Authorization header at all
+                headers["Authorization"] = "Bearer " + key
             req = urllib.request.Request(
                 _endpoint(), data=self._body(image_b64, prompt, max_tokens, system),
-                headers={"Content-Type": "application/json",
-                         "Authorization": "Bearer " + key})
+                headers=headers)
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as r:
                     data = json.loads(r.read())
-                txt = data["choices"][0]["message"]["content"]
-                if isinstance(txt, list):
+                msg = data["choices"][0]["message"]
+                # Reasoning-first gateways (MiMo and friends) answer with
+                # content=None and stream the trace into reasoning_content —
+                # .get or the None.strip() crash below skips straight past
+                # the shape adaptation, silently returning '' forever.
+                txt = msg.get("content") or ""
+                if isinstance(txt, list):  # content-part arrays (OpenAI-style)
                     txt = ' '.join(p.get('text', '') for p in txt if isinstance(p, dict))
+                reason = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                if isinstance(reason, list):
+                    reason = ' '.join(p.get('text', '') for p in reason if isinstance(p, dict))
+                if not txt.strip():
+                    if self._shape == 0:
+                        # thinking left content empty — retry with thinking
+                        # explicitly off (the gateway honors it; the caller's
+                        # own client config proves it — same body shape)
+                        log.info("vision gateway returned empty content "
+                                 "(reasoning %d chars); retrying with thinking "
+                                 "disabled (shape 1)", len(reason))
+                        self._shape = 1
+                        continue
+                    if reason.strip():
+                        # thinking still on despite the flag — mine the
+                        # Answer: line out of the reasoning trace instead
+                        # of throwing the reply away
+                        txt = reason
                 txt = txt.strip().lower()
-                if not txt and self._shape == 0:
-                    # answered but left content empty — reasoning-first gateway
-                    # thinking by default; retry with thinking explicitly off
-                    log.info("vision gateway returned empty content; retrying with "
-                             "thinking disabled (shape 1)")
-                    self._shape = 1
-                    continue
                 return txt
             except urllib.error.HTTPError as e:
                 last_err = f"HTTP {e.code}"
@@ -231,12 +259,14 @@ class KeyPool:
         return self._classify_with_prompt(image_b64, prompt, max_keys, timeout)
 
     def ask(self, image_b64: str, prompt: str,
-            max_keys: int = 8, timeout: int = 40, max_tokens: int = 512,
+            max_keys: int = 8, timeout: int = 90, max_tokens: int = 512,
             system: str = "") -> str:
         """Ask a free-form question, return the model's full response text.
 
         Use for numbered-grid challenges (classify → cell number) where
-        the answer is a token or short phrase, not just yes/no.
+        the answer is a token or short phrase, not just yes/no. The 90 s
+        timeout budgets a local GGUF vision model on CPU-ish hardware;
+        callers keep their own harder deadlines above it.
         `system` prepends a system message carrying the output-format
         contract — reasoning models leak prose answers without one.
         Returns '' on total failure.

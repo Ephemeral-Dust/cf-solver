@@ -4,9 +4,10 @@ hCaptcha renders images on a <canvas>. Instead of slicing the canvas into tiles 
 classifying each tile individually (which fails on reasoning-style challenges like
 "click the flower the bee never lands on"), we overlay a numbered grid on the full
 canvas and ask the vision model: "which cell number?" This turns an expensive
-grounding problem into a simple classification problem — the VLM chooses from N²
+grounding problem into a simple classification problem — the VLM chooses from N
 labels instead of guessing pixel coordinates, and it costs ONE API call per page
-instead of 16.
+instead of 16. Canvases with no detectable tile grid (free-floating targets)
+fall back to point mode: a percentage ruler and coordinate-pair answers.
 
 Grid-overlay also enables drag challenges: ask for two cells (source, target) and
 execute a programmatic drag via page.mouse.
@@ -26,11 +27,10 @@ from PIL import Image, ImageDraw
 
 log = logging.getLogger(__name__)
 
-# Fallback tile grid when gutter detection fails. hCaptcha's classic image
-# challenge is 3x3 — a 4x4 label overlay on a 3x3 tile layout splits every
-# tile in four and maps clicks onto the wrong pixels. Real tile boundaries
-# are detected per canvas in _detect_grid; this is only the floor.
-# HC_GRID=<n> pins the count and skips detection (experiment knob).
+# Uniform n x n grid for the drag solver and the no-canvas edge case. Grid
+# challenges get their real, possibly rectangular boundaries from
+# _detect_grid; canvases with no consistent grid go to point mode instead.
+# HC_GRID=<n> pins a uniform grid and skips detection (experiment knob).
 _GRID = 3
 _SKIP_SEL = ".button-submit"
 _SKIP_WORDS = ("skip", "跳过", "huppel", "ohita", "überspringen")
@@ -88,16 +88,17 @@ def _grid_overlay(b64: str, geom: dict) -> str:
     tiles instead of an arbitrary subdivision that cuts tiles in half.
     """
     img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
-    xb, yb, n = geom["xb"], geom["yb"], geom["n"]
+    xb, yb = geom["xb"], geom["yb"]
+    nx, ny = geom["nx"], geom["ny"]
     w, h = img.size
     draw = ImageDraw.Draw(img)
     for x in xb[1:-1]:
-        draw.line([(x, 0), (x, h - 1)], fill="red", width=2)
+        draw.line([(x, yb[0]), (x, yb[-1] - 1)], fill="red", width=2)
     for y in yb[1:-1]:
-        draw.line([(0, y), (w - 1, y)], fill="red", width=2)
+        draw.line([(xb[0], y), (xb[-1] - 1, y)], fill="red", width=2)
     idx = 0
-    for r in range(n):
-        for c in range(n):
+    for r in range(ny):
+        for c in range(nx):
             tx, ty = xb[c] + 4, yb[r] + 4
             draw.rectangle([tx - 2, ty - 2, tx + 20, ty + 14], fill="yellow")
             draw.text((tx + 2, ty + 1), str(idx), fill="black")
@@ -110,61 +111,239 @@ def _grid_overlay(b64: str, geom: dict) -> str:
 _ROT90 = getattr(Image, "Transpose", Image).ROTATE_90
 
 
-def _flat_line_positions(img, axis: int) -> list[int]:
-    """Pixel columns (axis=0) or rows (axis=1) that are one flat color throughout.
+# A gutter pixel line is one flat color: max-min over the whole line <= tol.
+_FLAT_TOL = 12
+# A flat line only counts as structure when its constant run spans this
+# fraction of the axis it runs along. A 40%-height flat column is a tile
+# gutter or a margin edge; a 15% run is just a plain strip of sky in a photo.
+_MIN_RUN_FRAC = 0.40
+# Flat bands wider than this are margins/UI panels, not tile gutters: their
+# boundaries are candidate REGION edges instead of cell boundaries.
+_MAX_GUTTER_W = 30
+# Gutter centers closer than this describe the SAME cell boundary: a busy
+# photo can leave a short flat strip beside the real gutter (content starts
+# a few px inside the cell), splitting one boundary into two bands. A false
+# band between two real gutters would also break the contiguous-gutter
+# assembly in _axis_grids. Clustering keeps the member with the longest run
+# — the trustworthy center. Real cell widths are far larger than this.
+_GUTTER_MERGE = 16
+# A real gutter separates busy content on both sides (probed 0.3 cell in).
+# A pixel line whose longest flat run covers this fraction of its length
+# reads as background (margin, panel face, header strip), not photo
+# content: the clean edge of a reference panel mimics a gutter, tiles with
+# real images do not. Tile photos with one flat column (sky) still read
+# busy — the run dies at the region edge where the UI background resumes.
+_BUSY_RUN_FRAC = 0.75
+# Accepted grids: cell size spread (max/min over cells on one axis), cell
+# aspect ratio range, region area as a fraction of the canvas.
+_MAX_UNIFORMITY = 1.45
+_CELL_AR = (0.5, 2.0)
+_MIN_REGION_FRAC = 0.25
 
-    hCaptcha separates challenge tiles with plain-color gutters, so a line
-    flat end to end is a gutter (or a padding edge). Exact per-line spread
-    over every pixel (no sampling gaps thin content could hide between).
-    Pillow's MIN/MAX extrema filters were removed in 12.x, so this uses a
-    pure zip scan — C-level fast on a challenge-sized canvas, and portable
-    across Pillow versions. Consecutive flat lines group into runs, reported
-    as run centers. `img` must be mode L.
+
+def _longest_flat_run(line, tol: int) -> tuple[int, int, int]:
+    """Longest constant-color run along one pixel line: (length, start, end).
+
+    Tracks an anchor color and restarts when a pixel leaves the tolerance
+    window — gutters are solid colors, so a single run spans the gutter.
     """
-    if axis == 1:
-        img = img.transpose(_ROT90)  # rows become columns
-    w, h = img.size
-    if h < 2:
-        return []
-    data = img.tobytes()  # mode L: one byte per pixel, row-major
-    rows = [data[r * w:(r + 1) * w] for r in range(h)]
-    flat = [i for i, col in enumerate(zip(*rows)) if max(col) - min(col) <= 12]
-    runs, out = [], []
-    for i in flat:
-        if runs and i == runs[-1] + 1:
-            runs.append(i)
+    best = (1, 0, 0)
+    start, anchor = 0, line[0]
+    for i in range(1, len(line)):
+        if abs(line[i] - anchor) > tol:
+            if i - start > best[0]:
+                best = (i - start, start, i - 1)
+            start, anchor = i, line[i]
+    if len(line) - start > best[0]:
+        best = (len(line) - start, start, len(line) - 1)
+    return best
+
+
+def _flat_bands(data: bytes, w: int, h: int) -> list[tuple[int, int, int, int]]:
+    """Vertical structure bands of a mode-L image (row-major bytes).
+
+    Consecutive columns sharing a long vertical constant run group into one
+    band: (x_lo, x_hi, run_y0, run_y1). Tile gutters come out narrow; flat
+    margins and panel sides come out wide. `img` must be mode L.
+    """
+    min_run = int(_MIN_RUN_FRAC * h)
+    cols = zip(*[data[r * w:(r + 1) * w] for r in range(h)])
+    hits = []
+    for x, col in enumerate(cols):
+        ln, y0, y1 = _longest_flat_run(col, _FLAT_TOL)
+        if ln >= min_run:
+            hits.append((x, y0, y1))
+    bands, cur = [], []
+    for x, y0, y1 in hits:
+        if (cur and x == cur[-1][0] + 1
+                and abs(y0 - cur[-1][1]) <= 12 and abs(y1 - cur[-1][2]) <= 12):
+            cur.append((x, y0, y1))
         else:
-            if runs:
-                out.append(runs[len(runs) // 2])
-            runs = [i]
-    if runs:
-        out.append(runs[len(runs) // 2])
+            if cur:
+                bands.append(cur)
+            cur = [(x, y0, y1)]
+    if cur:
+        bands.append(cur)
+    out = []
+    for band in bands:
+        # conservative run shared across the band; union if too disjoint
+        y0 = max(seg[1] for seg in band)
+        y1 = min(seg[2] for seg in band)
+        if y1 - y0 < min_run:
+            y0 = min(seg[1] for seg in band)
+            y1 = max(seg[2] for seg in band)
+        out.append((band[0][0], band[-1][0], y0, y1))
     return out
 
 
-def _geom_from_n(lines: list[int], size: int, n: int):
-    """Cell boundaries for an n-cell axis: a flat line near each internal
-    boundary (within 10% of a cell), or None. Rejects accidental flat lines
-    (a plain sky across a photo) because they won't land on ALL n-1 slots."""
-    inner = [c for c in lines if 2 < c < size - 2]
-    tol = 0.10 * size / n
-    bounds = []
-    for k in range(1, n):
-        exp = size * k / n
-        cand = [c for c in inner if abs(c - exp) <= tol]
-        if not cand:
-            return None
-        bounds.append(min(cand, key=lambda c: abs(c - exp)))
-    if len(set(bounds)) != n - 1:
-        return None
-    return [0] + bounds + [size]
+def _axis_struct(data: bytes, w: int, h: int, flip_runs: bool = False):
+    """Split one axis's flat bands into (gutters, region-edge candidates).
+
+    gutters: narrow bands as (center, run_lo, run_hi) — internal cell
+    boundaries, plus background bands hugging a canvas edge (they are
+    padding, not separators: their center would cut the edge tiles).
+    edges: both boundaries of every wide flat band — margins and panel
+    sides bound regions rather than cells, so their positions are offered
+    to _axis_grids as region closers.
+    Adjacent gutters (within _GUTTER_MERGE) are clustered into one boundary,
+    keeping the band with the longest flat run.
+    flip_runs: when data is a transposed copy of the image, band positions
+    are already original-axis rows but the runs run along mirrored columns;
+    flip each (run_lo, run_hi) back to original coordinates so both axes'
+    runs are comparable in _covers.
+    """
+    gutters, edges = [], []
+    for x_lo, x_hi, y0, y1 in _flat_bands(data, w, h):
+        pos = (x_lo + x_hi) // 2
+        if x_hi - x_lo + 1 <= _MAX_GUTTER_W:
+            if pos <= 12 or pos >= w - 12:
+                edges.extend((x_lo, x_hi + 1))
+            else:
+                gutters.append((pos, y0, y1))
+        else:
+            edges.extend((x_lo, x_hi + 1))
+    gutters.sort()
+    merged = []
+    for pos, y0, y1 in gutters:
+        if merged and pos - merged[-1][0] <= _GUTTER_MERGE:
+            if y1 - y0 > merged[-1][2] - merged[-1][1]:
+                merged[-1] = (pos, y0, y1)  # longer run = truer boundary
+            continue
+        merged.append((pos, y0, y1))
+    if flip_runs:
+        merged = [(p, h - 1 - r1, h - 1 - r0) for p, r0, r1 in merged]
+    return merged, sorted(set(e for e in edges if 0 <= e <= w))
+
+
+def _close_edge(edges: list[int], expected: float, size: int, gap: float):
+    """Region boundary closest to the expected cell edge: (pos, real) or None.
+
+    Accepts real flat-band edges within 0.6 cell of the expected position
+    (real=True); otherwise clamps the extrapolation itself when it lands
+    within 0.6 cell of the canvas bounds (real=False — a grid flush to the
+    canvas has no background band there, so the canvas bound IS the edge).
+    Callers prefer real closings: a clean UI-panel edge near the expected
+    boundary is evidence the region is real, a clamped one is not.
+    """
+    lo, hi = expected - 0.6 * gap, expected + 0.6 * gap
+    cand = [e for e in edges if lo <= e <= hi]
+    if cand:
+        return (min(cand, key=lambda e: abs(e - expected)), True)
+    if -0.6 * gap <= expected <= size + 0.6 * gap:
+        return (min(max(expected, 0.0), float(size)), False)
+    return None
+
+
+def _busy_at(data: bytes, size: int, other: int, x: int) -> bool:
+    """True if the pixel line at x reads as content, not as a flat UI strip.
+
+    data: mode-L row-major bytes of an image `size` wide by `other` tall
+    (pass transposed bytes for the Y axis so original rows read as columns).
+    A line whose longest flat run covers >= _BUSY_RUN_FRAC of its length is
+    UI background — margin, panel face, header — not photo content.
+    """
+    if x < 1 or x >= size - 1:
+        return False
+    col = bytes(data[r * size + x] for r in range(other))
+    ln, _, _ = _longest_flat_run(col, _FLAT_TOL)
+    return ln < _BUSY_RUN_FRAC * other
+
+
+def _axis_grids(gutters, edges, size: int,
+                data: bytes = b"", other: int = 0) -> list[dict]:
+    """Candidate cell-boundary sets for one axis: [{bounds, guts, real}, ...].
+
+    A grid = a contiguous run of >=2 internal gutters lying on one evenly
+    spaced grid (cell width = gutter spacing), closed on both sides by
+    region boundaries; `real` counts closings made by real flat-band edges
+    rather than canvas-bound clamps. Cell sizes must agree within
+    _MAX_UNIFORMITY. When pixel `data` (width `size`, height `other`) is
+    passed, every gutter must have busy content on both sides — see
+    _busy_at. >=2 gutters keeps every candidate at 3+ cells per
+    axis — a 2-cell axis is point-mode territory anyway (point mode
+    answers any click-select task).
+    """
+    out = []
+    n = len(gutters)
+    for i in range(n):
+        for j in range(i + 1, n):
+            gs = gutters[i:j + 1]
+            xs = [g[0] for g in gs]
+            gap = (xs[-1] - xs[0]) / (len(xs) - 1)
+            if gap < 8:
+                continue
+            if any(abs(x - (xs[0] + k * gap)) > 0.15 * gap
+                   for k, x in enumerate(xs)):
+                continue  # gutters must lie on one evenly spaced grid
+            if data and other:
+                d = max(int(0.3 * gap), _MAX_GUTTER_W // 2 + 4)
+                if d < gap // 2 - 1 and any(
+                        not _busy_at(data, size, other, x + s * d)
+                        for x in xs for s in (-1, 1)):
+                    continue  # gutters must divide content, not UI strips
+            lo = _close_edge(edges, xs[0] - gap, size, gap)
+            hi = _close_edge(edges, xs[-1] + gap, size, gap)
+            if lo is None or hi is None or hi[0] - lo[0] < 2 * gap:
+                continue
+            bounds = [lo[0]] + xs + [hi[0]]
+            widths = [bounds[k + 1] - bounds[k] for k in range(len(bounds) - 1)]
+            if max(widths) > _MAX_UNIFORMITY * min(widths):
+                continue
+            if len(bounds) - 1 > 12:
+                continue
+            out.append({"bounds": bounds, "guts": gs,
+                        "real": int(lo[1]) + int(hi[1])})
+    return out
+
+
+def _covers(guts, lo: float, hi: float) -> bool:
+    """Every internal gutter's flat run must span region [lo, hi] (15% slop).
+
+    The cross-axis proof that two per-axis grids describe ONE rectangle —
+    a vertical gutter flat only beside the header band cannot belong to a
+    grid whose rows run through the tiles.
+    """
+    span = hi - lo
+    if span <= 0:
+        return False
+    slop = 0.15 * span
+    return all(g[1] <= lo + slop and g[2] >= hi - slop for g in guts)
 
 
 def _detect_grid(b64: str):
-    """Detect the real tile grid from canvas pixels: {n, xb, yb} or None.
+    """Detect the real challenge grid from canvas pixels: {nx, ny, xb, yb} or None.
 
-    Gutters must line up evenly on BOTH axes with the same tile count before
-    we trust a subdivision. HC_GRID pins the candidate (skips the search).
+    The 2026 widget is a composite UI: a task header band on top, flat
+    margins, sometimes a reference panel beside the tiles — gutters are
+    flat only WITHIN the challenge region, so whole-canvas line scanning
+    cut through tiles (a 5x4 grocery grid read as 3x3, red lines mid-
+    sandwich). This finds flat bands per axis, treats narrow bands as
+    gutters and wide bands as region edges, assembles cell-boundary
+    candidates per axis, and accepts only pairs that cross-validate: every
+    chosen gutter's run must span the other axis's region. Rectangular
+    grids are first-class; no consistent grid returns None and the caller
+    switches to point mode (free-floating targets have no grid at all).
+    HC_GRID pins a uniform n x n subdivision and skips detection.
     """
     try:
         img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("L")
@@ -174,22 +353,49 @@ def _detect_grid(b64: str):
     if w < 90 or h < 90:
         return None
     pin = os.getenv("HC_GRID", "").strip()
-    cands = [int(pin)] if pin.isdigit() else [3, 4, 2, 5]
-    for n in cands:
-        xb = _geom_from_n(_flat_line_positions(img, 0), w, n)
-        yb = _geom_from_n(_flat_line_positions(img, 1), h, n)
-        if xb and yb:
-            log.info("tile grid detected: %dx%d on %dx%d canvas xb=%s yb=%s",
-                     n, n, w, h, xb, yb)
-            return {"n": n, "xb": xb, "yb": yb}
-    log.info("no tile gutters matched a square grid; fallback %dx%d",
-             _GRID, _GRID)
+    if pin.isdigit():
+        n = max(2, int(pin))
+        log.info("HC_GRID pins uniform %dx%d grid on %dx%d canvas", n, n, w, h)
+        return _uniform_geom(n, w, h)
+    ldata = img.tobytes()
+    tdata = img.transpose(_ROT90).tobytes()
+    gx, ex = _axis_struct(ldata, w, h)
+    gy, ey = _axis_struct(tdata, h, w, flip_runs=True)
+    if not gx or not gy:
+        log.info("no tile gutters on %dx%d canvas (point mode)", w, h)
+        return None
+    x_cands = _axis_grids(gx, ex, w, ldata, h)
+    y_cands = _axis_grids(gy, ey, h, tdata, w)
+    best = None
+    for xc in x_cands:
+        for yc in y_cands:
+            x0, x1 = xc["bounds"][0], xc["bounds"][-1]
+            y0, y1 = yc["bounds"][0], yc["bounds"][-1]
+            if not _covers(xc["guts"], y0, y1) or not _covers(yc["guts"], x0, x1):
+                continue
+            cw = (x1 - x0) / (len(xc["bounds"]) - 1)
+            ch = (y1 - y0) / (len(yc["bounds"]) - 1)
+            if not (_CELL_AR[0] <= cw / ch <= _CELL_AR[1]):
+                continue
+            if (x1 - x0) * (y1 - y0) < _MIN_REGION_FRAC * w * h:
+                continue
+            score = (x1 - x0) * (y1 - y0)
+            if best is None or score > best[0]:
+                best = (score, xc["bounds"], yc["bounds"])
+    if best:
+        xb, yb = best[1], best[2]
+        nx, ny = len(xb) - 1, len(yb) - 1
+        log.info("challenge grid: %dx%d region [%d,%d]x[%d,%d] on %dx%d canvas",
+                 nx, ny, xb[0], xb[-1], yb[0], yb[-1], w, h)
+        return {"nx": nx, "ny": ny, "xb": xb, "yb": yb}
+    log.info("no cross-validated grid on %dx%d canvas (point mode)", w, h)
     return None
 
 
 def _uniform_geom(n: int, w: int, h: int) -> dict:
-    """Even subdivision of a w x h canvas — the no-detection fallback."""
-    return {"n": n, "xb": [w * k // n for k in range(n + 1)],
+    """Even n x n subdivision of a w x h canvas — the pinned/drag fallback."""
+    return {"nx": n, "ny": n,
+            "xb": [w * k // n for k in range(n + 1)],
             "yb": [h * k // n for k in range(n + 1)]}
 
 
@@ -276,24 +482,27 @@ def _save_shot(gridded_b64: str, meta: dict) -> None:
         pass
 
 
-async def _pick_cells(fr, keypool, target: str) -> tuple[list[int], dict]:
+async def _pick_cells(fr, keypool, target: str):
     """Ask the vision model which cells satisfy *target*; returns (picks, geom).
 
-    ONE model call per page. The tile grid is DETECTED from canvas gutters
-    (hCaptcha's classic layout is 3x3; a fixed 4x4 subdivision cuts tiles in
-    half and mismaps clicks), and the same geometry is returned so clicks use
-    the exact cells the model was shown. The system message carries the
-    output grammar — small/reasoning models follow a format contract stated
-    as a system rule with one worked example far better than "reply ONLY"
-    buried in a long user prompt. The parser trusts the final `Answer:` line
-    over reasoning prose.
+    ONE model call per page. When the canvas holds a real tile grid, picks
+    are cell indices and geom is that grid (clicks reuse its boundaries).
+    When detection finds no grid — free-floating targets on a busy
+    background, the area-select family — geom is None and picks are
+    (x%, y%) percentage points for _click_points instead. The system
+    message carries the output grammar — small/reasoning models follow a
+    format contract stated as a system rule with one worked example far
+    better than "reply ONLY" buried in a long user prompt. The parser
+    trusts the final `Answer:` line over reasoning prose.
     """
     b64 = await _get_canvas_b64(fr)
     if not b64:
         return [], _uniform_geom(_GRID, 300, 300)
-    geom = _detect_grid(b64) or _uniform_geom(_GRID, *_img_size(b64))
-    n = geom["n"]
-    N = n * n
+    geom = _detect_grid(b64)
+    if geom is None:
+        return await _pick_points(b64, keypool, target)
+    nx, ny = geom["nx"], geom["ny"]
+    N = nx * ny
     gridded = _grid_overlay(b64, geom)
     cap = _required_count(target)
     system = (
@@ -304,7 +513,7 @@ async def _pick_cells(fr, keypool, target: str) -> tuple[list[int], dict]:
         "that holds the task text or a reference list — it is the description."
     )
     prompt = (
-        f"{n}x{n} grid, cells 0..{N - 1} (yellow label at each cell's "
+        f"{nx}x{ny} grid, cells 0..{N - 1} (yellow label at each cell's "
         f"top-left). Task: \"{target}\". "
     )
     if cap:
@@ -313,7 +522,7 @@ async def _pick_cells(fr, keypool, target: str) -> tuple[list[int], dict]:
         "Example — task \"Select the 2 images containing a clock\", clocks in "
         f"cells 3 and 9: Answer: 3,9. Which cells satisfy the task?"
     )
-    text = await asyncio.to_thread(keypool.ask, gridded, prompt, 8, 40, 200,
+    text = await asyncio.to_thread(keypool.ask, gridded, prompt, 8, 90, 512,
                                    system)
     log.info("_pick_cells(%r) -> %s", target, text[:400])
     picks = _parse_cells(text, N)
@@ -323,6 +532,85 @@ async def _pick_cells(fr, keypool, target: str) -> tuple[list[int], dict]:
     _save_shot(gridded, {"target": target, "response": text, "picks": picks,
                          "cap": cap, "geom": geom})
     return picks, geom
+
+
+def _ruler_overlay(b64: str) -> str:
+    """Overlay a percentage ruler (10x10 red lines, 0..90 labels) on the canvas.
+
+    Point-mode challenges have no tiles to number; the ruler gives the model
+    coordinates it can read off the image instead of estimating pixels blind,
+    and the same percentages map straight back to canvas pixels on click.
+    """
+    img = Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+    w, h = img.size
+    draw = ImageDraw.Draw(img)
+    for k in range(1, 10):
+        x, y = w * k // 10, h * k // 10
+        draw.line([(x, 0), (x, h - 1)], fill=(255, 60, 60), width=1)
+        draw.line([(0, y), (w - 1, y)], fill=(255, 60, 60), width=1)
+    for k in range(10):
+        draw.text((w * k // 10 + 3, 3), str(k * 10), fill="yellow")
+        draw.text((3, h * k // 10 + 3), str(k * 10), fill="yellow")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _parse_points(text: str, cap) -> list[tuple[int, int]]:
+    """Extract (x%, y%) pairs from the model reply, Answer: line first.
+
+    Numbers are read in pairs off the final `Answer:` line (the whole reply
+    when there is none); values clamp to 0..100, duplicate points drop, and
+    the task's exact-count cap trims the list.
+    """
+    answers = re.findall(r"(?im)^\s*\**\s*answer\s*\**\s*[:=].*$", text)
+    src = answers[-1] if answers else text
+    nums = [int(m) for m in re.findall(r"\d{1,3}", src)]
+    pts, seen = [], set()
+    for k in range(0, len(nums) - 1, 2):
+        pt = (min(nums[k], 100), min(nums[k + 1], 100))
+        if pt not in seen:
+            seen.add(pt)
+            pts.append(pt)
+    if cap and len(pts) > cap:
+        pts = pts[:cap]
+    return pts
+
+
+async def _pick_points(b64: str, keypool, target: str):
+    """No-grid challenge (area-select family): ask for percentage points.
+
+    Returns (points, None) — the None geom tells the caller to click points
+    instead of cells. One point per requested object; the exact-count cap
+    trims extras. Points are percents of the image the model was shown.
+    """
+    cap = _required_count(target)
+    marked = _ruler_overlay(b64)
+    system = (
+        "You are a coordinate-reading function. You receive an image with a "
+        "red 10x10 percentage ruler (labels 0,10,...,90 along the top and "
+        "left edges) and a task. Reply with at most one short reasoning "
+        "line, then a final line formatted exactly `Answer: 34,61 70,15` "
+        "(space-separated x,y pairs; each value 0..100 = percent of image "
+        "width/height, x first) or `Answer: none`."
+    )
+    prompt = (
+        f"Task: \"{target}\". Give one point at the center of each object "
+        f"that satisfies the task. "
+    )
+    if cap:
+        prompt += f"Name EXACTLY {cap} objects. "
+    prompt += (
+        "Example — task \"Click the two cats\", cats at (34,61) and (70,15): "
+        "Answer: 34,61 70,15. Which points satisfy the task?"
+    )
+    text = await asyncio.to_thread(keypool.ask, marked, prompt, 8, 90, 512,
+                                   system)
+    log.info("_pick_points(%r) -> %s", target, text[:400])
+    pts = _parse_points(text, cap)
+    _save_shot(marked, {"target": target, "response": text, "picks": pts,
+                        "cap": cap, "geom": None})
+    return pts, None
 
 
 async def _classify_tiles(fr, keypool, target: str) -> list[int]:
@@ -345,11 +633,11 @@ async def _click_tiles(page, indices: list[int], geom: dict,
     the exact center — dead-center clicks on every tile are a robot tell
     in mouse-coordinate scoring (pattern borrowed from captain's humanize).
     """
-    n = geom["n"]
+    nx = geom["nx"]
     sx = cbox["width"] / canvas_w if canvas_w else 1.0
     sy = cbox["height"] / canvas_h if canvas_h else 1.0
     for idx in indices:
-        col, row = idx % n, idx // n
+        col, row = idx % nx, idx // nx
         x0, x1 = geom["xb"][col], geom["xb"][col + 1]
         y0, y1 = geom["yb"][row], geom["yb"][row + 1]
         px = x0 + (x1 - x0) * random.uniform(0.32, 0.68)
@@ -362,16 +650,38 @@ async def _click_tiles(page, indices: list[int], geom: dict,
             log.debug("tile %d click: %s", idx, str(e).splitlines()[0])
 
 
+async def _click_points(page, pts, cbox: dict,
+                        canvas_w: int, canvas_h: int) -> None:
+    """Click percentage points on the canvas (no-grid point mode).
+
+    Points are percents of the canvas the model was shown (ruler overlay);
+    map through the bounding-box/canvas-attribute ratio like _click_tiles.
+    A light position jitter keeps taps off the exact ruler-intersection
+    coordinates a robot would tap.
+    """
+    sx = cbox["width"] / canvas_w if canvas_w else 1.0
+    sy = cbox["height"] / canvas_h if canvas_h else 1.0
+    for fx, fy in pts:
+        px = canvas_w * (fx + random.uniform(-1.5, 1.5)) / 100.0
+        py = canvas_h * (fy + random.uniform(-1.5, 1.5)) / 100.0
+        x, y = cbox["x"] + px * sx, cbox["y"] + py * sy
+        try:
+            await page.mouse.click(x, y)
+            await asyncio.sleep(0.3)
+        except Exception as e:
+            log.debug("point (%d,%d) click: %s", fx, fy, str(e).splitlines()[0])
+
+
 def _cell_click_xy(geom: dict, idx: int, cbox: dict,
                    canvas_w: int, canvas_h: int) -> tuple[float, float]:
     """On-screen (x, y) center of cell `idx` — same coordinate mapping as
     _click_tiles, but deliberately without jitter: drag drops need the exact
     center so the block lands squarely on the target cell.
     """
-    n = geom["n"]
+    nx = geom["nx"]
     sx = cbox["width"] / canvas_w if canvas_w else 1.0
     sy = cbox["height"] / canvas_h if canvas_h else 1.0
-    col, row = idx % n, idx // n
+    col, row = idx % nx, idx // nx
     px = (geom["xb"][col] + geom["xb"][col + 1]) / 2
     py = (geom["yb"][row] + geom["yb"][row + 1]) / 2
     return (cbox["x"] + px * sx, cbox["y"] + py * sy)
@@ -391,10 +701,10 @@ async def _solve_drag(fr, page, keypool) -> bool:
     if not b64:
         return False
     geom = _detect_grid(b64) or _uniform_geom(_GRID, *_img_size(b64))
-    n = geom["n"]
+    nx, ny = geom["nx"], geom["ny"]
     gridded = _grid_overlay(b64, geom)
     prompt = (
-        f"This image has a {n}x{n} numbered grid (0..{n * n - 1}, yellow "
+        f"This image has a {nx}x{ny} numbered grid (0..{nx * ny - 1}, yellow "
         f"label). The task requires dragging one cell to another. "
         f"Reply ONLY two cell numbers: `source,target` — the block to drag, "
         f"then where to drop it (e.g. `4,10`)."
@@ -561,7 +871,9 @@ async def solve_hcaptcha_challenge(fr, page, keypool, max_pages: int = 5) -> boo
             return False
 
         picks, geom = await _pick_cells(fr, keypool, target)
-        log.info("grid pick -> %s (geom n=%d)", picks, geom["n"])
+        log.info("pick -> %s (%s)", picks,
+                 "points" if geom is None
+                 else "grid %dx%d" % (geom["nx"], geom["ny"]))
         cap = _required_count(target)
         if (not picks or (cap and len(picks) < cap)) and rerolls < 3:
             # Low confidence: every hCaptcha task has at least one answer,
@@ -577,10 +889,12 @@ async def solve_hcaptcha_challenge(fr, page, keypool, max_pages: int = 5) -> boo
             # Button was not Skip (selection already armed) — click anyway.
 
         r = meta["canvasRect"]
-        await _click_tiles(page, picks, geom,
-                           {"x": r["x"], "y": r["y"],
-                            "width": r["cssW"], "height": r["cssH"]},
-                           r["w"], r["h"])
+        cbox = {"x": r["x"], "y": r["y"],
+                "width": r["cssW"], "height": r["cssH"]}
+        if geom is None:
+            await _click_points(page, picks, cbox, r["w"], r["h"])
+        else:
+            await _click_tiles(page, picks, geom, cbox, r["w"], r["h"])
         await asyncio.sleep(2)
 
         clicked, clicked_text = await _click_submit(fr)
