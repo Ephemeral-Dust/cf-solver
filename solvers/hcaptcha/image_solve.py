@@ -457,6 +457,35 @@ def _parse_cells(text: str, n_cells: int) -> list[int]:
     return nums(text)
 
 
+def _parse_drag_pair(text: str, n_cells: int) -> tuple[int | None, int | None]:
+    """Pick (source, target) from a drag reply, range-checked.
+
+    The naive digit scan that crashed the live drag solve: reasoning prose
+    and the prompt's own example numbers leak in out of range — a verbatim
+    `4,10` reply on a 3x3 grid (cells 0..8) indexes past the geometry
+    arrays. Priority: the final `Answer:` line (the prompt's contract),
+    else every in-range number in the reply. Needs two DISTINCT in-range
+    numbers after filtering; returns (None, None) otherwise so the caller
+    rerolls instead of clicking garbage.
+    """
+    def nums(s):
+        out, seen = [], set()
+        for m in re.finditer(r"\d+", s):
+            v = int(m.group())
+            if 0 <= v < n_cells and v not in seen:
+                seen.add(v)
+                out.append(v)
+        return out
+
+    answers = re.findall(r"(?im)^\s*\**\s*answer\s*\**\s*[:=].*$", text)
+    cand = nums(answers[-1]) if answers else []
+    if len(cand) < 2:
+        cand = nums(text)
+    if len(cand) >= 2:
+        return cand[0], cand[-1]
+    return None, None
+
+
 def _save_shot(gridded_b64: str, meta: dict) -> None:
     """Persist the gridded challenge image + model exchange for offline audit.
 
@@ -702,20 +731,27 @@ async def _solve_drag(fr, page, keypool) -> bool:
         return False
     geom = _detect_grid(b64) or _uniform_geom(_GRID, *_img_size(b64))
     nx, ny = geom["nx"], geom["ny"]
+    n_cells = nx * ny
+    # Example pair must be IN RANGE for this grid: a fixed `4,10` example
+    # gets parroted verbatim by small models even on a 3x3 (cells 0..8),
+    # and an out-of-range pick crashed the cell mapping live.
+    ex_src = min(4, n_cells - 2)
+    ex_tgt = min(10, n_cells - 1)
+    if ex_tgt <= ex_src:
+        ex_tgt = ex_src + 1
     gridded = _grid_overlay(b64, geom)
     prompt = (
-        f"This image has a {nx}x{ny} numbered grid (0..{nx * ny - 1}, yellow "
+        f"This image has a {nx}x{ny} numbered grid (0..{n_cells - 1}, yellow "
         f"label). The task requires dragging one cell to another. "
         f"Reply ONLY two cell numbers: `source,target` — the block to drag, "
-        f"then where to drop it (e.g. `4,10`)."
+        f"then where to drop it (e.g. `{ex_src},{ex_tgt}`)."
     )
     text = await asyncio.to_thread(keypool.ask, gridded, prompt)
     log.info("_solve_drag -> %s", text[:100])
-    nums = re.findall(r"\d+", text)
-    if len(nums) < 2:
-        log.warning("_solve_drag: couldn't parse source/target from %r", text[:80])
+    src, tgt = _parse_drag_pair(text, n_cells)
+    if src is None:
+        log.warning("_solve_drag: no valid source/target pair in %r", text[:80])
         return False
-    src, tgt = int(nums[0]), int(nums[-1])
     cbox = await fr.locator("canvas").bounding_box()
     dims = await fr.evaluate(
         "() => { const c = document.querySelector('canvas');"

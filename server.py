@@ -9,6 +9,7 @@ import re
 import socket
 import sys
 import time
+import traceback
 from collections import deque
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -1207,6 +1208,15 @@ async def solve(req: SolveRequest = Body(..., openapi_examples=_SOLVE_EXAMPLES))
         raise HTTPException(400, str(e))
     except Exception as e:
         log.error("Solve failed: %s", e, exc_info=True)
+        # the crash escaped mid-solve: put a self-describing failure record
+        # in the ring buffer so /logs shows it without the container logs
+        tb = traceback.extract_tb(e.__traceback__)
+        where = f" at {tb[-1].filename.rsplit('/', 1)[-1]}:{tb[-1].lineno}" if tb else ""
+        _log_solve(req.type, req.sitekey, req.url, {
+            "solved": False,
+            "error": f"{type(e).__name__}: {str(e)[:120]}{where}",
+            "elapsed": round(time.time() - _solve_current[task_id]["started_at"], 1),
+        })
         if acquired is not None:
             _report_pool(req, {"solved": False, "error": str(e)[:120]}, acquired)
         raise HTTPException(500, str(e))
