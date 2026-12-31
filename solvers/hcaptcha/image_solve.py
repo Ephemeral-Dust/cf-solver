@@ -486,6 +486,57 @@ def _parse_drag_pair(text: str, n_cells: int) -> tuple[int | None, int | None]:
     return None, None
 
 
+# One drag op: `4->72,18` (cell source, percent target) or `4->7` (cell
+# source, cell target). `->`/`>`/unicode arrow all accepted. The percent
+# alternative must come first: greedy cell-number matching would otherwise
+# read `4->7` out of `4->72,18` and leave `2,18` as junk.
+_DRAG_OP_RE = re.compile(
+    r"(\d{1,3})\s*(?:->|[>→])\s*(\d{1,3})\s*%?\s*,\s*(\d{1,3})\s*%?"
+    r"|(\d{1,3})\s*(?:->|[>→])\s*(\d{1,3})")
+
+
+def _parse_drag_ops(text: str, n_cells: int) -> list[tuple]:
+    """Extract drag operations from the model reply.
+
+    Each op is (src_cell, x%, y%) or (src_cell, tgt_cell) — see _DRAG_OP_RE.
+    Sources must be in range for this grid (out-of-range was the live
+    crash); percent targets clamp to 0..100, cell targets must be in range
+    or the op is dropped. A final `Answer:` line wins when it carries a
+    complete arrow op; otherwise the whole reply is scanned. Legacy bare
+    `4,7` replies (no arrow) become one cell-to-cell op.
+    """
+    def norm(src, a, b):
+        if b is not None:  # percent-pair form
+            return (int(src), min(int(a), 100), min(int(b), 100))
+        tgt = int(a)
+        return (int(src), tgt) if tgt < n_cells else None
+
+    def scan(s):
+        ops = []
+        for m in _DRAG_OP_RE.finditer(s):
+            src, a, b = m.group(1), m.group(2), m.group(3)
+            if src is None:  # cell-target form matched
+                src, a = m.group(4), m.group(5)
+            src = int(src)
+            if src >= n_cells:
+                continue  # out-of-range source: same crash the pair scan made
+            op = norm(src, a, b)
+            if op:
+                ops.append(op)
+        if not ops:
+            pair = _parse_drag_pair(s, n_cells)
+            if pair[0] is not None:
+                ops.append((pair[0], pair[1]))
+        return ops
+
+    answers = re.findall(r"(?im)^\s*\**\s*answer\s*\**\s*[:=].*$", text)
+    if answers:
+        got = scan(answers[-1])
+        if got:
+            return got
+    return scan(text)
+
+
 def _save_shot(gridded_b64: str, meta: dict) -> None:
     """Persist the gridded challenge image + model exchange for offline audit.
 
@@ -679,6 +730,18 @@ async def _click_tiles(page, indices: list[int], geom: dict,
             log.debug("tile %d click: %s", idx, str(e).splitlines()[0])
 
 
+def _point_click_xy(fx: float, fy: float, cbox: dict,
+                    canvas_w: int, canvas_h: int) -> tuple[float, float]:
+    """On-screen (x, y) for an image-percent point — the coordinate mapping
+    _click_points uses, without the click (drag drops need it too).
+    """
+    sx = cbox["width"] / canvas_w if canvas_w else 1.0
+    sy = cbox["height"] / canvas_h if canvas_h else 1.0
+    px = canvas_w * (fx + random.uniform(-1.5, 1.5)) / 100.0
+    py = canvas_h * (fy + random.uniform(-1.5, 1.5)) / 100.0
+    return (cbox["x"] + px * sx, cbox["y"] + py * sy)
+
+
 async def _click_points(page, pts, cbox: dict,
                         canvas_w: int, canvas_h: int) -> None:
     """Click percentage points on the canvas (no-grid point mode).
@@ -688,12 +751,8 @@ async def _click_points(page, pts, cbox: dict,
     A light position jitter keeps taps off the exact ruler-intersection
     coordinates a robot would tap.
     """
-    sx = cbox["width"] / canvas_w if canvas_w else 1.0
-    sy = cbox["height"] / canvas_h if canvas_h else 1.0
     for fx, fy in pts:
-        px = canvas_w * (fx + random.uniform(-1.5, 1.5)) / 100.0
-        py = canvas_h * (fy + random.uniform(-1.5, 1.5)) / 100.0
-        x, y = cbox["x"] + px * sx, cbox["y"] + py * sy
+        x, y = _point_click_xy(fx, fy, cbox, canvas_w, canvas_h)
         try:
             await page.mouse.click(x, y)
             await asyncio.sleep(0.3)
@@ -717,13 +776,19 @@ def _cell_click_xy(geom: dict, idx: int, cbox: dict,
 
 
 async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
-    """Solve a drag challenge: identify source and target cells, then drag.
+    """Solve a drag challenge: plan drag ops, then execute them.
 
-    Uses the same numbered-grid approach as _pick_cells but asks for TWO
-    cells (source=where to grab, target=where to drop). Executes a
-    programmatic drag (move, down, animate steps, up) via page.mouse.
+    The model plans operations in arrow form (see _parse_drag_ops):
+    `4->72,18` grabs cell 4 and drops it at image-percent (72,18) — real
+    drop targets like the gap of a "complete the circle" ring are not
+    cells — while `4->7` drops onto cell 7; semicolons carry multi-block
+    tasks ("Drag TWO characters..."). Each op runs through page.mouse
+    (move, down, animate steps, up); hCaptcha auto-verifies when every
+    drop lands, and the caller harvests the token for the verdict.
     Saves an audit shot like the other modes: this is the path live
     f95zone challenges take, so the exchange must be inspectable.
+    `target` is the challenge task text, recorded for the audit shot and
+    sent to the model, which cannot see the widget header otherwise.
 
     ponytail: best-effort — drag adversarial challenges may still fail.
     Upgrade path: mouse.drag_and_drop or target-specific coordinate tuning.
@@ -745,20 +810,35 @@ async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
     # the task text lives in the widget header, not on the canvas: without
     # it the model only sees numbered tiles and no instruction to read
     task = f"Task: {target}\n" if target else ""
+    system = (
+        "You are a drag planner. You receive an image with a numbered grid "
+        "overlay and a task. Reply with at most one short reasoning line, "
+        "then a final line formatted exactly `Answer: 4->72,18` — a source "
+        "cell number, an arrow, and the drop point as x,y percents of the "
+        "image (0..100). When the drop target is a whole numbered tile use "
+        "`Answer: 4->7` (cell number) instead. When the task drags several "
+        "blocks, separate the operations with semicolons: `Answer: 4->72,18; "
+        "2->9`. Never drag the cell that holds the task text or a reference "
+        "list — it is the description."
+    )
     prompt = (
         f"{task}This image has a {nx}x{ny} numbered grid (0..{n_cells - 1}, "
-        f"yellow label). The task requires dragging one cell to another. "
-        f"Reply ONLY two cell numbers: `source,target` — the block to drag, "
-        f"then where to drop it (e.g. `{ex_src},{ex_tgt}`)."
+        f"yellow labels). Plan the drag the task asks for (example shape: "
+        f"`{ex_src}->{ex_tgt}`)."
     )
-    text = await asyncio.to_thread(keypool.ask, gridded, prompt)
-    log.info("_solve_drag -> %s", text[:100])
-    src, tgt = _parse_drag_pair(text, n_cells)
+    text = await asyncio.to_thread(keypool.ask, gridded, prompt, 8, 90, 512,
+                                   system)
+    log.info("_solve_drag -> %s", text[:120])
+    cap = _required_count(target)
+    ops = _parse_drag_ops(text, n_cells)
+    if cap and len(ops) > cap:
+        log.info("drag cap %d for %r: %s -> %s", cap, target, ops, ops[:cap])
+        ops = ops[:cap]
     _save_shot(gridded, {"target": target, "response": text,
-                         "picks": [] if src is None else [src, tgt],
-                         "cap": None, "geom": geom, "mode": "drag"})
-    if src is None:
-        log.warning("_solve_drag: no valid source/target pair in %r", text[:80])
+                         "picks": [list(op) for op in ops],
+                         "cap": cap, "geom": geom, "mode": "drag"})
+    if not ops:
+        log.warning("_solve_drag: no valid drag ops in %r", text[:80])
         return False
     cbox = await fr.locator("canvas").bounding_box()
     dims = await fr.evaluate(
@@ -766,26 +846,37 @@ async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
         " return c ? [c.width, c.height] : [0, 0]; }")
     if not cbox or not dims or not dims[0]:
         return False
-    sx, sy = _cell_click_xy(geom, src, cbox, dims[0], dims[1])
-    tx, ty = _cell_click_xy(geom, tgt, cbox, dims[0], dims[1])
-    try:
-        await page.mouse.move(sx, sy)
-        await asyncio.sleep(0.2)
-        await page.mouse.down()
-        # animate drag in ~10 smooth steps
-        steps = 10
-        for i in range(1, steps + 1):
-            fx = sx + (tx - sx) * i / steps
-            fy = sy + (ty - sy) * i / steps
-            await page.mouse.move(fx, fy)
-            await asyncio.sleep(0.05)
-        await page.mouse.up()
-        await asyncio.sleep(1)
-        log.info("_solve_drag: %d -> %d done", src, tgt)
-        return True
-    except Exception as e:
-        log.warning("_solve_drag failed: %s", str(e).splitlines()[0])
-        return False
+    for op in ops:
+        # grab point: exact cell center (pressing off the block misses it);
+        # drop point: percent target gets the usual light jitter, cell
+        # target the exact center so the block lands squarely on the tile.
+        sx, sy = _cell_click_xy(geom, op[0], cbox, dims[0], dims[1])
+        if len(op) == 4:
+            tx, ty = _point_click_xy(op[1], op[2], cbox, dims[0], dims[1])
+        else:
+            tx, ty = _cell_click_xy(geom, op[1], cbox, dims[0], dims[1])
+        try:
+            await page.mouse.move(sx, sy)
+            await asyncio.sleep(0.2)
+            await page.mouse.down()
+            # animate drag in ~10 smooth steps
+            steps = 10
+            for i in range(1, steps + 1):
+                fx = sx + (tx - sx) * i / steps
+                fy = sy + (ty - sy) * i / steps
+                await page.mouse.move(fx, fy)
+                await asyncio.sleep(0.05)
+            await page.mouse.up()
+            await asyncio.sleep(0.6)
+            log.info("_solve_drag: %s done", str(op))
+        except Exception as e:
+            log.warning("_solve_drag op %s failed: %s", op,
+                        str(e).splitlines()[0])
+            return False
+    # hCaptcha auto-verifies once every planned drop has landed; no submit
+    # click here — the caller harvests the token to learn the verdict.
+    await asyncio.sleep(1)
+    return True
 
 async def _detect_a11y_text(fr) -> bool:
     """Detect a11y free-text-entry challenge: has text input + canvas."""
