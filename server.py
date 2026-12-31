@@ -24,6 +24,21 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("captcha-solver")
 
 
+class _QuietHealthFilter(logging.Filter):
+    """Drop uvicorn access lines for health probes.
+
+    compose polls /health every 30 s; the probe itself is cheap and worth
+    keeping, but its access-log line buries solve progress under ~120
+    `GET /health 200` lines an hour. Only the log line is dropped.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return '"GET /health ' not in record.getMessage()
+
+
+logging.getLogger("uvicorn.access").addFilter(_QuietHealthFilter())
+
+
 def _load_dotenv() -> None:
     """KEY=VALUE lines from a `.env` beside this file fill the environment
     before any solver reads it; real environment variables always win. The
