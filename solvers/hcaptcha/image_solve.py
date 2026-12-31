@@ -716,12 +716,14 @@ def _cell_click_xy(geom: dict, idx: int, cbox: dict,
     return (cbox["x"] + px * sx, cbox["y"] + py * sy)
 
 
-async def _solve_drag(fr, page, keypool) -> bool:
+async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
     """Solve a drag challenge: identify source and target cells, then drag.
 
     Uses the same numbered-grid approach as _pick_cells but asks for TWO
     cells (source=where to grab, target=where to drop). Executes a
     programmatic drag (move, down, animate steps, up) via page.mouse.
+    Saves an audit shot like the other modes: this is the path live
+    f95zone challenges take, so the exchange must be inspectable.
 
     ponytail: best-effort — drag adversarial challenges may still fail.
     Upgrade path: mouse.drag_and_drop or target-specific coordinate tuning.
@@ -740,15 +742,21 @@ async def _solve_drag(fr, page, keypool) -> bool:
     if ex_tgt <= ex_src:
         ex_tgt = ex_src + 1
     gridded = _grid_overlay(b64, geom)
+    # the task text lives in the widget header, not on the canvas: without
+    # it the model only sees numbered tiles and no instruction to read
+    task = f"Task: {target}\n" if target else ""
     prompt = (
-        f"This image has a {nx}x{ny} numbered grid (0..{n_cells - 1}, yellow "
-        f"label). The task requires dragging one cell to another. "
+        f"{task}This image has a {nx}x{ny} numbered grid (0..{n_cells - 1}, "
+        f"yellow label). The task requires dragging one cell to another. "
         f"Reply ONLY two cell numbers: `source,target` — the block to drag, "
         f"then where to drop it (e.g. `{ex_src},{ex_tgt}`)."
     )
     text = await asyncio.to_thread(keypool.ask, gridded, prompt)
     log.info("_solve_drag -> %s", text[:100])
     src, tgt = _parse_drag_pair(text, n_cells)
+    _save_shot(gridded, {"target": target, "response": text,
+                         "picks": [] if src is None else [src, tgt],
+                         "cap": None, "geom": geom, "mode": "drag"})
     if src is None:
         log.warning("_solve_drag: no valid source/target pair in %r", text[:80])
         return False
@@ -869,7 +877,7 @@ async def solve_hcaptcha_challenge(fr, page, keypool, max_pages: int = 5) -> boo
         return await _solve_a11y_text(fr, page, keypool)
     if meta.get("isDrag"):
         log.warning("drag challenge — best-effort via grid")
-        solved = await _solve_drag(fr, page, keypool)
+        solved = await _solve_drag(fr, page, keypool, meta.get("target") or "")
         if not solved:
             await _click_submit(fr)  # Skip if drag fails
         return solved

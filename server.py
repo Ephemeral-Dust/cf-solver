@@ -1201,6 +1201,13 @@ async def solve(req: SolveRequest = Body(..., openapi_examples=_SOLVE_EXAMPLES))
         if acquired is not None:
             # browser hung past the deadline — almost always a dead pool proxy
             _report_pool(req, {"solved": False, "error": "solve deadline (408)"}, acquired)
+        # same self-describing record as the crash branch: a 408 that leaves
+        # the ring buffer empty forces a container-logs dive to learn anything
+        _log_solve(req.type, req.sitekey, req.url, {
+            "solved": False,
+            "error": f"solve deadline after {deadline}s",
+            "elapsed": round(time.time() - _solve_current[task_id]["started_at"], 1),
+        })
         raise HTTPException(408, f"solve timed out after {max(90, int(req.timeout_s or 90))}s")
     except HTTPException:
         raise

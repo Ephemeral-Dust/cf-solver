@@ -109,6 +109,10 @@ class KeyPool:
         # learned body shape: 0 = stock OpenAI (max_tokens), 1 = gateway that
         # wants max_completion_tokens and thinking explicitly off (see _body)
         self._shape = 0
+        # one line at construction so a misconfigured or stale gateway config
+        # is visible in the container logs without pasting the env file
+        log.info("KeyPool: base=%s model=%s keys=%d anon=%s",
+                 base or _DEFAULT_BASE, self.model, len(self.keys), self.anon)
 
     def _next_live_key(self) -> str:
         with self._lock:
