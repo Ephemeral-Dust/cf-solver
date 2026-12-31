@@ -727,9 +727,11 @@ async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
     incomplete plan (1 of 2 drags) parks the widget in "verifying" for
     minutes, burning the solve deadline. So: the point-mode ruler overlay,
     ops as `x1,y1 -> x2,y2` percents (see _parse_drag_pts), the exact drag
-    count written into the prompt with one corrective re-ask when the model
-    under-plans, and a plan still short of the count rerolls (Skip, via the
-    False return) instead of dragging half an answer.
+    count written into the prompt with randomized example coords (the model
+    copies examples verbatim), one corrective re-ask when the plan is
+    structurally broken (under-planned, shared drop point, or parroted
+    example), and a plan still broken after that rerolls (Skip, via the
+    False return) instead of dragging a doomed answer.
 
     Each op runs through page.mouse (move, down, animate steps, up);
     hCaptcha auto-verifies when every drop lands, and the caller harvests
@@ -747,37 +749,64 @@ async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
         return False
     cap = _required_count(target)
     marked = _ruler_overlay(b64)
+    # Example coords are RANDOMIZED per call: run 5 proved the model copies
+    # the example verbatim — a fixed example sat right on real item
+    # positions and got echoed back on two different challenges without the
+    # model looking at the image at all. Random coords make parroting both
+    # detectable (ops == example) and useless (wrong drops fail visibly).
+    ex = [(random.randint(10, 45), random.randint(20, 45)),
+          (random.randint(55, 90), random.randint(15, 45)),
+          (random.randint(10, 45), random.randint(55, 90)),
+          (random.randint(55, 90), random.randint(55, 90))]
+    ex_single = f"{ex[0][0]},{ex[0][1]} -> {ex[1][0]},{ex[1][1]}"
+    ex_multi = f"{ex_single}; {ex[2][0]},{ex[2][1]} -> {ex[3][0]},{ex[3][1]}"
+    ex_ops = [(ex[0][0], ex[0][1], ex[1][0], ex[1][1]),
+              (ex[2][0], ex[2][1], ex[3][0], ex[3][1])]
     system = (
         "You are a drag planner. You receive an image with a red 10x10 "
         "percentage ruler (labels 0,10,...,90 along the top and left edges) "
         "and a task. Reply with at most one short reasoning line, then a "
-        "final line formatted exactly `Answer: 17,40 -> 71,45` — grab the "
+        f"final line formatted exactly `Answer: {ex_single}` — grab the "
         "point x1,y1, an arrow, then the drop point x2,y2; each value "
         "0..100 = percent of image width/height, x first. Several drags: "
-        "separate the operations with semicolons, e.g. `Answer: 17,40 -> "
-        "71,45; 17,82 -> 71,45`. Only items carrying a Move handle are "
-        "draggable; drop each on its matching shadow or marked slot, never "
-        "onto another item."
+        f"separate the operations with semicolons, e.g. `Answer: {ex_multi}`. "
+        "Only items carrying a Move handle are draggable; drop each on its "
+        "matching shadow or marked slot, never onto another item, and never "
+        "two items on the same spot. The example coordinates are made up — "
+        "read the real positions off the ruler."
     )
     task = f'Task: "{target}". ' if target else ""
     need = (f"The task needs EXACTLY {cap} drags — give EXACTLY {cap} "
             f"operations. " if cap else "Give exactly one operation. ")
+    example = ex_multi if cap and cap > 1 else ex_single
     prompt = (
         f"{task}Draggable items carry a Move handle; drop targets are "
         f"shadow silhouettes or marked slots. {need}"
-        f"Example — grab the item at (17,40), drop it on its shadow at "
-        f"(71,45): Answer: 17,40 -> 71,45. Plan the drags the task asks for."
+        f"Example (made-up coords): Answer: {example}. Plan the drags the "
+        f"task asks for, reading real positions off the ruler."
     )
     text = await asyncio.to_thread(keypool.ask, marked, prompt, 8, 90, 512,
                                    system)
     log.info("_solve_drag -> %s", text[:200])
     ops = _parse_drag_pts(text)
+    # one corrective re-ask (same image, the call is cheap) when the plan is
+    # structurally broken: under-planned, two items sharing one drop point,
+    # or the reply just parroted the example coords instead of reading
+    problems = []
     if cap and 0 < len(ops) < cap:
-        # under-planned answer: re-ask once (same image, the call is cheap)
-        # before condemning the challenge to a full reroll
-        fix = (f"You listed {len(ops)} drag operation(s) but the task needs "
-               f"EXACTLY {cap}. Re-answer with all {cap} operations, "
-               f"semicolon-separated.")
+        problems.append(f"you listed {len(ops)} drag operation(s) but the "
+                        f"task needs EXACTLY {cap}")
+    if len(ops) >= 2 and len({op[2:] for op in ops}) < len(ops):
+        problems.append("two operations drop at the same location — each "
+                        "item has its own matching shadow at a different "
+                        "location")
+    if ops and all(op in ex_ops for op in ops):
+        problems.append("you copied the example coordinates instead of "
+                        "reading the image")
+    if problems:
+        fix = ("; ".join(problems).capitalize()
+               + ". Re-answer with the correct number of operations, "
+                 "semicolon-separated, reading real positions off the ruler.")
         text = await asyncio.to_thread(keypool.ask, marked, prompt + "\n" + fix,
                                        8, 90, 512, system)
         log.info("_solve_drag reask -> %s", text[:200])
@@ -791,6 +820,9 @@ async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
     if not ops or (cap and len(ops) < cap):
         log.warning("_solve_drag: plan incomplete (%d/%s ops) in %r",
                     len(ops), cap, text[:80])
+        return False
+    if len(ops) >= 2 and len({op[2:] for op in ops}) < len(ops):
+        log.warning("_solve_drag: duplicate drop points %s — reroll", str(ops))
         return False
     cbox = await fr.locator("canvas").bounding_box()
     dims = await fr.evaluate(
