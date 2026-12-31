@@ -11,6 +11,18 @@
 </head>
 <body>
 <!-- hcaptcha widget -->
+<script>
+// Callback target for data-callback on the widget div: api.js calls this with
+// the solved response. Newer flows may pass an object ({token, key}) instead
+// of a string, so normalize here, at the cleanest capture point there is —
+// the callback ARGUMENT, before any textarea round-trip can coerce it.
+window.__hcCb = function (r) {
+  try {
+    window.__hcCbToken = (r && typeof r === "object")
+      ? (r.token || r.response || "") : String(r || "");
+  } catch (e) { window.__hcCbToken = ""; }
+};
+</script>
 <script src="https://js.hcaptcha.com/1/api.js" async defer></script>
 </body>
 </html>

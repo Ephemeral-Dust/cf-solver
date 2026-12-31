@@ -272,6 +272,15 @@ async def _get_hcaptcha_token(page, max_attempts: int = 30,
     for _ in range(max_attempts):
         if captured and captured.get("token"):
             return captured["token"]
+        # data-callback=__hcCb on the stub widget: the callback ARGUMENT is
+        # the cleanest capture point api.js offers — the solved response
+        # handed over before any textarea round-trip can coerce an object.
+        try:
+            tok = await page.evaluate("() => window.__hcCbToken || ''")
+            if _looks_like_token(tok):
+                return tok
+        except Exception:
+            pass
         # Raw textarea writes captured pre-coercion, newest first: this is
         # the object api.js actually resolved with, read before the DOM
         # stringified it into "[object Object]".
@@ -374,7 +383,7 @@ async def solve_hcaptcha(sitekey: str, url: str, max_attempts: int = 3,
     """
     t0 = time.monotonic()
     async with _solve_lock:
-        div = f'<div class="h-captcha" data-sitekey="{sitekey}"></div>'
+        div = f'<div class="h-captcha" data-sitekey="{sitekey}" data-callback="__hcCb"></div>'
         page_data = HTML_TEMPLATE.replace("<!-- hcaptcha widget -->", div)
 
         async with await cloakbrowser.launch_async(**_browser_kwargs(proxy)) as browser:
@@ -426,9 +435,15 @@ async def solve_hcaptcha(sitekey: str, url: str, max_attempts: int = 3,
                 # The failure must be self-describing: on a remote instance
                 # the error string in the solve record is the only view into
                 # what the browser saw.
+                try:
+                    cb = await page.evaluate(
+                        "() => String(window.__hcCbToken || '')")
+                except Exception:
+                    cb = ""
                 diag = {
                     "clicked": clicked,
                     "challenge": had_challenge,
+                    "cb": cb[:120],
                     "check": captured.get("diag", [])[-6:],
                     "raw": [str(v)[:160] for v in
                             (await _frame_harvest(page, "raw"))[-6:]],

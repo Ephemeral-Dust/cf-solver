@@ -5,6 +5,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import time
@@ -13,7 +14,7 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 from contextlib import asynccontextmanager
-from fastapi import Body, Depends, FastAPI, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, FileResponse, HTTPException, Query
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, Field, model_validator
 
@@ -1432,6 +1433,41 @@ async def get_logs(lines: int = Query(50, ge=1, le=200, description="How many re
     `total` is the full ring-buffer size; `logs` is the requested slice of it."""
     # lines is already clamped to [1,200] by Query(ge/le) — no re-clamp needed.
     return {"logs": list(_solve_log)[:lines], "total": len(_solve_log)}
+
+
+@app.get("/shots", tags=["monitoring"], operation_id="listShots",
+         dependencies=[Depends(_bearer)],
+         summary="Recent hCaptcha challenge images + vision exchanges (newest first)")
+async def list_shots(limit: int = Query(10, ge=1, le=40, description="Max shot records")):
+    """Newest challenge images the vision solver was shown (HC_SHOTS_DIR,
+    default /tmp/hc-shots). Each record: id, target, response, picks, cap,
+    geom — the parsed exchange. The PNG beside it (GET /shots/{id}.png) is
+    the EXACT gridded image the model saw, so a wrong pick is auditable
+    without touching the solver box."""
+    d = _Path(os.getenv("HC_SHOTS_DIR", "/tmp/hc-shots"))
+    shots = []
+    if d.is_dir():
+        for j in sorted(d.glob("*.json"), reverse=True)[:limit]:
+            try:
+                meta = json.loads(j.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            meta["id"] = j.stem
+            shots.append(meta)
+    return {"shots": shots, "dir": str(d)}
+
+
+@app.get("/shots/{shot_id}.png", tags=["monitoring"], operation_id="getShot",
+         dependencies=[Depends(_bearer)],
+         summary="The exact gridded challenge image a vision model was shown")
+async def get_shot(shot_id: str):
+    """PNG for one shot record. shot_id is the numeric id from GET /shots."""
+    if not re.fullmatch(r"\d{1,20}", shot_id):
+        raise HTTPException(400, "bad shot id")
+    p = _Path(os.getenv("HC_SHOTS_DIR", "/tmp/hc-shots")) / (shot_id + ".png")
+    if not p.is_file():
+        raise HTTPException(404, "shot not found")
+    return FileResponse(p, media_type="image/png")
 
 
 @app.get("/status", response_model=StatusResponse, tags=["monitoring"],

@@ -123,21 +123,30 @@ class KeyPool:
         with self._lock:
             self._dead[key] = time.monotonic() + cooldown
 
-    def _body(self, image_b64: str, prompt: str, max_tokens: int) -> bytes:
+    def _body(self, image_b64: str, prompt: str, max_tokens: int,
+              system: str = "") -> bytes:
         """Request body in the shape this gateway has accepted before.
 
         Shape 0 is stock OpenAI. Shape 1 swaps the token cap field to
         `max_completion_tokens` (strict gateways 400 on `max_tokens`) and
         disables thinking (reasoning-first models spend the whole cap on
         chain-of-thought and leave `content` empty).
+
+        `system` (optional) prepends a system message: small models follow an
+        output-format contract stated as a system rule far more reliably than
+        one buried in a long user prompt.
         """
         cap = "max_completion_tokens" if self._shape else "max_tokens"
+        msgs: list = []
+        if system:
+            msgs.append({"role": "system", "content": system})
+        msgs.append({"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url",
+             "image_url": {"url": f"data:image/png;base64,{image_b64}"}}]})
         body = {
             "model": self.model,
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url",
-                 "image_url": {"url": f"data:image/png;base64,{image_b64}"}}]}],
+            "messages": msgs,
             cap: max_tokens, "temperature": 0,
         }
         if self._shape:
@@ -145,7 +154,8 @@ class KeyPool:
         return json.dumps(body).encode()
 
     def _call(self, image_b64: str, prompt: str,
-              max_keys: int, timeout: int, max_tokens: int) -> str:
+              max_keys: int, timeout: int, max_tokens: int,
+              system: str = "") -> str:
         """Call the vision gateway, return raw response string (lowercased, stripped).
 
         Rotates keys on 401/403/429 (parks dead) and 5xx (transient).
@@ -159,7 +169,7 @@ class KeyPool:
         while tried < budget:
             key = self._next_live_key()
             req = urllib.request.Request(
-                _endpoint(), data=self._body(image_b64, prompt, max_tokens),
+                _endpoint(), data=self._body(image_b64, prompt, max_tokens, system),
                 headers={"Content-Type": "application/json",
                          "Authorization": "Bearer " + key})
             try:
@@ -221,14 +231,18 @@ class KeyPool:
         return self._classify_with_prompt(image_b64, prompt, max_keys, timeout)
 
     def ask(self, image_b64: str, prompt: str,
-            max_keys: int = 8, timeout: int = 40, max_tokens: int = 512) -> str:
+            max_keys: int = 8, timeout: int = 40, max_tokens: int = 512,
+            system: str = "") -> str:
         """Ask a free-form question, return the model's full response text.
 
         Use for numbered-grid challenges (classify → cell number) where
         the answer is a token or short phrase, not just yes/no.
+        `system` prepends a system message carrying the output-format
+        contract — reasoning models leak prose answers without one.
         Returns '' on total failure.
         """
-        return self._call(image_b64, prompt, max_keys, timeout, max_tokens)
+        return self._call(image_b64, prompt, max_keys, timeout, max_tokens,
+                          system)
 
 
 # self-check: pool loads, rotates, and a 1x1 red tile classifies without crashing.
