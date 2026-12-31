@@ -470,28 +470,31 @@ _DRAG_PT_RE = re.compile(
 def _parse_drag_pts(text: str) -> list[tuple[int, int, int, int]]:
     """Extract drag operations as (x1%, y1%, x2%, y2%) from the model reply.
 
-    A final `Answer:` line wins when it carries complete ops; otherwise the
-    whole reply is scanned. Values clamp to 0..100; the arrow form is the
-    prompt's contract, and as a fallback a reply that is exactly groups of
-    four numbers (no arrows) is read as consecutive ops — same leniency
-    _parse_points gives point-mode replies.
+    Only the final `Answer:` marker (and whatever trails it) is parsed; a
+    reply without one is a parse failure, not a fallback scan. Run 7 proved
+    why: a thinking gateway filled the whole completion budget with `x,y`
+    prose and never reached an Answer line, and the old whole-reply scan
+    mined 13-20 junk ops out of that reasoning soup and dragged them. An
+    empty list here means: re-ask, then reroll — never drag prose. Values
+    clamp to 0..100; the arrow form is the prompt's contract, and as a
+    fallback an Answer tail that is exactly groups of four numbers (no
+    arrows) is read as consecutive ops — same leniency _parse_points gives
+    point-mode replies.
     """
-    def scan(s):
-        ops = []
-        for m in _DRAG_PT_RE.finditer(s):
-            ops.append(tuple(min(int(m.group(i)), 100) for i in range(1, 5)))
-        if not ops:
-            nums = [min(int(x), 100) for x in re.findall(r"\d{1,3}", s)]
-            if len(nums) >= 4:
-                ops = [tuple(nums[i:i + 4]) for i in range(0, len(nums) - 3, 4)]
-        return ops
-
-    answers = re.findall(r"(?im)^\s*\**\s*answer\s*\**\s*[:=].*$", text)
-    if answers:
-        got = scan(answers[-1])
-        if got:
-            return got
-    return scan(text)
+    mark = None
+    for m in re.finditer(r"(?im)^\s*\**\s*answer\s*\**\s*[:=]", text):
+        mark = m
+    if not mark:
+        return []
+    tail = text[mark.start():]
+    ops = []
+    for m in _DRAG_PT_RE.finditer(tail):
+        ops.append(tuple(min(int(m.group(i)), 100) for i in range(1, 5)))
+    if not ops:
+        nums = [min(int(x), 100) for x in re.findall(r"\d{1,3}", tail)]
+        if len(nums) >= 4:
+            ops = [tuple(nums[i:i + 4]) for i in range(0, len(nums) - 3, 4)]
+    return ops
 
 
 def _save_shot(gridded_b64: str, meta: dict) -> None:
@@ -559,7 +562,7 @@ async def _pick_cells(fr, keypool, target: str):
         "Example — task \"Select the 2 images containing a clock\", clocks in "
         f"cells 3 and 9: Answer: 3,9. Which cells satisfy the task?"
     )
-    text = await asyncio.to_thread(keypool.ask, gridded, prompt, 8, 90, 512,
+    text = await asyncio.to_thread(keypool.ask, gridded, prompt, 8, 180, 1600,
                                    system)
     log.info("_pick_cells(%r) -> %s", target, text[:400])
     picks = _parse_cells(text, N)
@@ -641,7 +644,7 @@ async def _pick_points(b64: str, keypool, target: str):
         "Example — task \"Click the two cats\", cats at (34,61) and (70,15): "
         "Answer: 34,61 70,15. Which points satisfy the task?"
     )
-    text = await asyncio.to_thread(keypool.ask, marked, prompt, 8, 90, 512,
+    text = await asyncio.to_thread(keypool.ask, marked, prompt, 8, 180, 1600,
                                    system)
     log.info("_pick_points(%r) -> %s", target, text[:400])
     pts = _parse_points(text, cap)
@@ -729,9 +732,9 @@ async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
     ops as `x1,y1 -> x2,y2` percents (see _parse_drag_pts), the exact drag
     count written into the prompt with randomized example coords (the model
     copies examples verbatim), one corrective re-ask when the plan is
-    structurally broken (under-planned, shared drop point, or parroted
-    example), and a plan still broken after that rerolls (Skip, via the
-    False return) instead of dragging a doomed answer.
+    structurally broken (no Answer line, under-planned, shared drop point,
+    or parroted example), and a plan still broken after that rerolls (Skip,
+    via the False return) instead of dragging a doomed answer.
 
     Each op runs through page.mouse (move, down, animate steps, up);
     hCaptcha auto-verifies when every drop lands, and the caller harvests
@@ -788,14 +791,18 @@ async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
         f"Example (made-up coords): Answer: {example}. Plan the drags the "
         f"task asks for, reading real positions off the ruler."
     )
-    text = await asyncio.to_thread(keypool.ask, marked, prompt, 8, 90, 512,
+    text = await asyncio.to_thread(keypool.ask, marked, prompt, 8, 180, 1600,
                                    system)
     log.info("_solve_drag -> %s", text[:200])
     ops = _parse_drag_pts(text)
-    # one corrective re-ask (same image, the call is cheap) when the plan is
-    # structurally broken: under-planned, two items sharing one drop point,
-    # or the reply just parroted the example coords instead of reading
+    # one corrective re-ask (same image, one extra model call) when the plan
+    # is structurally broken: no Answer line at all, under-planned, two items
+    # sharing one drop point, or the reply parroted the example coords
     problems = []
+    if not ops:
+        problems.append("your reply never produced an Answer line carrying "
+                        "the drag operations — answer with the Answer line "
+                        "only")
     if cap and 0 < len(ops) < cap:
         problems.append(f"you listed {len(ops)} drag operation(s) but the "
                         f"task needs EXACTLY {cap}")
@@ -811,7 +818,7 @@ async def _solve_drag(fr, page, keypool, target: str = "") -> bool:
                + ". Re-answer with the correct number of operations, "
                  "semicolon-separated, reading real positions off the ruler.")
         text = await asyncio.to_thread(keypool.ask, marked, prompt + "\n" + fix,
-                                       8, 90, 512, system)
+                                       8, 180, 1600, system)
         log.info("_solve_drag reask -> %s", text[:200])
         ops = _parse_drag_pts(text)
     if cap and len(ops) > cap:
